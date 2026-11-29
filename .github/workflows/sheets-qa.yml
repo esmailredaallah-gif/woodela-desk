@@ -1,6 +1,11 @@
 name: Sheets checkout QA
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    types: [synchronize]
+    paths:
+      - .github/workflows/sheets-qa.yml
   push:
     branches: [develop]
     paths:
@@ -25,7 +30,7 @@ jobs:
           npm install --no-audit --no-fund --no-save playwright@1.56.1
           npx playwright install --with-deps chromium
       - id: auth
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           project_id: woodela-qa
           workload_identity_provider: projects/778928794780/locations/global/workloadIdentityPools/woodela-github-qa/providers/github-actions
@@ -48,3 +53,27 @@ jobs:
           done
           node .github/qa/checkout.cjs
           python .github/qa/verify_rows.py
+  reject-pull-request:
+    if: github.event_name == 'pull_request' && github.event.pull_request.number == 5 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'develop'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      id-token: write
+    steps:
+      - id: exchange
+        continue-on-error: true
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          project_id: woodela-qa
+          workload_identity_provider: projects/778928794780/locations/global/workloadIdentityPools/woodela-github-qa/providers/github-actions
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Require provider rejection for the pull-request ref
+        env:
+          EXCHANGE_OUTCOME: ${{ steps.exchange.outcome }}
+        run: |
+          if [ "$EXCHANGE_OUTCOME" != failure ]; then
+            echo "::error::The provider accepted a pull-request ref outside develop."
+            exit 1
+          fi
+          echo "Federation failed as expected. Review the exchange error for the policy rejection reason."
