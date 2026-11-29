@@ -570,8 +570,11 @@ const quickAddSku=deepLinkParams.get('add');
 if(quickAddSku && PRODUCTS.some(p=>p.id===quickAddSku&&Number.isFinite(p.price))){
   const quantityRaw=Number(deepLinkParams.get('qty')||'1');
   const quantity=Number.isInteger(quantityRaw)?Math.min(Math.max(quantityRaw,1),25):1;
-  cart[quickAddSku]=Math.min((cart[quickAddSku]||0)+quantity,25,Math.max(0,50-totals().qty+(cart[quickAddSku]||0)));
-  save();updateCart();
+  if(!orderSending){
+    const before=cart[quickAddSku]||0;
+    const added=Math.min(quantity,25-before,50-totals().qty);
+    if(added>0){cart[quickAddSku]=before+added;save();updateCart();}
+  }
   try{history.replaceState(null,'',location.pathname+'#cart')}catch(e){}
   openCart();
 }else if(location.hash==='#cart'){
