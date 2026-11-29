@@ -297,7 +297,7 @@ const BUSINESS_WHATSAPP="201555342626";
 // الصق رابط /exec بعد نشر كود WOODELA-Direct-Checkout.gs في Google Apps Script.
 // بدون رابط منشور صالح يتعطل زر الطلب؛ لا يظهر نجاح وهمي أو طلب واتساب بدلًا عنه.
 const GOOGLE_SHEETS_WEBAPP_URL="https://script.google.com/macros/s/AKfycbyfFDt1d3Bbs9o_VCa4lEh_k8XfYde8CFM6Z8pILF_xc_OHzMVozch1DP4DSYTH8Kk1wA/exec";
-const LIVE_CHECKOUT_ENABLED=true; // Enable only after approval and backend catalogue verification.
+const LIVE_CHECKOUT_ENABLED=location.protocol==='https:' && ['woodela.com','www.woodela.com'].includes(location.hostname); // Never submit orders from local or preview hosts.
 
 function woodelaTrack(){}
 
