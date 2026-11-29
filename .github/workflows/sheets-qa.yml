@@ -10,7 +10,7 @@ permissions: {}
 jobs:
   checkout-qa:
     if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/develop'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 8
     permissions:
       contents: read
