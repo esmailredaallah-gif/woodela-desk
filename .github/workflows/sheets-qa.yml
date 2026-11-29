@@ -1,0 +1,50 @@
+name: Sheets checkout QA
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/sheets-qa.yml
+      - .github/qa/**
+permissions: {}
+jobs:
+  checkout-qa:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install test browser
+        working-directory: .github/qa
+        run: |
+          npm install --no-audit --no-fund --no-save playwright@1.56.1
+          npx playwright install --with-deps chromium
+      - id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: woodela-qa
+          workload_identity_provider: projects/778928794780/locations/global/workloadIdentityPools/woodela-github-qa/providers/github-actions
+          service_account: woodela-qa-orders@woodela-qa.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_lifetime: 600s
+          access_token_scopes: https://www.googleapis.com/auth/spreadsheets
+          create_credentials_file: false
+      - name: Verify checkout in the QA spreadsheet
+        env:
+          WOODELA_QA_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          python .github/qa/server.py >"$RUNNER_TEMP/woodela-qa.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for attempt in {1..20}; do
+            if curl -fsS http://127.0.0.1:4181/ -o /dev/null; then break; fi
+            if ! kill -0 "$server" 2>/dev/null; then cat "$RUNNER_TEMP/woodela-qa.log"; exit 1; fi
+            sleep 1
+          done
+          node .github/qa/checkout.cjs
+          python .github/qa/verify_rows.py
