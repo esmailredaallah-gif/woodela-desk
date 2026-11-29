@@ -33,7 +33,7 @@ Lighthouse 13.6.0 lab runs against the static build. Accessibility, best practic
 
 ## Release gate
 
-Ready for owner review in PR #5. The editor-trigger test verified real Google Sheets writes and status retrieval. It did not request the web app over HTTP. The private editor-bound script cannot access its active spreadsheet when served as a web app. Complete an HTTP end-to-end checkout from preview against a dedicated staging deployment with isolated storage before publishing. Production merge and deployment require owner approval.
+Ready for owner review in PR #5. The editor-trigger test verified real Google Sheets writes and status retrieval. It did not request the web app over HTTP. The private editor-bound script cannot access its active spreadsheet when served as a web app. The later GitHub OIDC verification below completed HTTP end-to-end checkout against isolated storage. Review that result before publishing. Production merge and deployment require owner approval.
 
 ## Publishing and rollback
 
@@ -41,3 +41,11 @@ Ready for owner review in PR #5. The editor-trigger test verified real Google Sh
 2. Record the current production commit and verify it matches the live Pages deployment. Review PR #5 and obtain explicit owner approval. Merge the approved PR and monitor GitHub Pages. Keep the production Apps Script deployment and sheet configuration in place.
 3. After Pages reports success, verify the public HTTPS homepage, representative product details, cart math and policies. Check the production service's read-only health response. Avoid submitting synthetic orders or sending WhatsApp messages from production.
 4. If the release breaks buying or deployment, revert the PR's merge through GitHub and let Pages rebuild from the previously verified source. Recheck the live URLs and read-only service health. Preserve all order rows and review any pending order by its request identifier before retrying.
+
+## GitHub OIDC live checkout verification
+
+GitHub Actions run 46295345358 completed successfully on develop. Its browser loaded the storefront through a runner-local QA server, which authenticated to the Google Sheets API via GitHub OIDC and the QA service account. The short-lived OAuth access token was supplied only to the runner. No service account key, paid hosting, or change to the production Apps Script or spreadsheet was required.
+
+The test spreadsheet tab `Checkout API QA 46295345358-1` contained exactly two rows after both requests were replayed. The server wrote and read back WD-261129-1001 (EGP 435 subtotal, 60 shipping, 495 total) and WD-261129-1002 (EGP 1000 subtotal, 0 shipping, 1000 total). Chromium recovered from an interrupted status response, rendered each verified number, and checked the WhatsApp destination and prefilled text without opening or sending it. The QA server rejected a client-supplied total inconsistent with its catalogue prices.
+
+This verifies checkout over HTTP through the isolated Sheets API adapter. The production Apps Script remained in place and was not sent a synthetic order. Production merge and deployment still require owner approval. The OIDC job checks the exact repository and develop ref before requesting credentials. Successful authentication proves that this identity is permitted by Google but does not independently audit the provider's rejection of other identities.
