@@ -24,6 +24,13 @@
 
 Lighthouse 13.6.0 lab runs against the static build. Accessibility, best practices and SEO scored 100 on both pages and device profiles in the final runs. Mobile load time remains the main performance opportunity, especially on product detail pages.
 
+## Isolated Google test and follow-up
+
+- A copy of the existing Apps Script order logic ran inside a private test spreadsheet with access scoped to that file. The spreadsheet recorded a PASS and exactly two new order rows. The recorded subtotal, shipping and total were EGP 435/60/495 and EGP 1000/0/1000. Repeating the first request returned the same order number without a third write. The status response recovered the order after its cache entry was cleared. An incorrect total was rejected.
+- Re-ran the isolated browser suite at 360, 390 and 1440 CSS pixels. The WhatsApp link had the expected business destination and the exact prefilled message with the verified order number. The test inspected the link without opening WhatsApp or sending anything.
+- Reduced startup layout work by using the hero intersection observer and skipping carousel measurements in grid view. In a matched Lighthouse comparison with gzip enabled, home mobile LCP was 2.9 s versus 3.0 s before the change and the performance score moved from 90 to 95. Home desktop performance was 100. Mobile product-page LCP was 4.3 s. The 2.5 s mobile target remains open. Design and image assets were preserved.
+- The release storefront references the production service only and continues to block order transmission on preview hosts. No test links or sheet settings were added to the storefront files.
+
 ## Release gate
 
-Ready for owner review in PR #5. The repository has the production Apps Script endpoint but supplies neither the source nor a staging endpoint paired with a test spreadsheet. A real isolated Google Apps Script and Sheets test must verify one row per request ID, server-side totals, status lookup and repeat submissions against the test spreadsheet before publishing. Production merge and deployment require owner approval.
+Ready for owner review in PR #5. The editor-trigger test verified real Google Sheets writes and status retrieval. It did not request the web app over HTTP. The private editor-bound script cannot access its active spreadsheet when served as a web app. Complete an HTTP end-to-end checkout from preview against a dedicated staging deployment with isolated storage before publishing. Production merge and deployment require owner approval.

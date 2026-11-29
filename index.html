@@ -620,13 +620,15 @@ if(quickAddSku && PRODUCTS.some(p=>p.id===quickAddSku&&Number.isFinite(p.price))
     const r=hero.getBoundingClientRect();
     document.body.classList.toggle('hero-near-fab',r.bottom>0 && r.top<window.innerHeight);
   };
-  update();
   if('IntersectionObserver' in window){
-    const observer=new IntersectionObserver(update,{threshold:0});
+    const observer=new IntersectionObserver(([entry])=>{
+      document.body.classList.toggle('hero-near-fab',entry.isIntersecting);
+    });
     observer.observe(hero);
+  }else{
+    window.addEventListener('scroll',update,{passive:true});
+    window.addEventListener('resize',update,{passive:true});
   }
-  window.addEventListener('scroll',update,{passive:true});
-  window.addEventListener('resize',update,{passive:true});
 })();
 </script>
 <script>
@@ -636,7 +638,7 @@ document.querySelectorAll('[data-collection]').forEach(link=>link.addEventListen
  });
 }));
 </script><script>document.querySelectorAll(".filter").forEach(b=>b.addEventListener("click",()=>document.querySelectorAll(".filter").forEach(x=>x.setAttribute("aria-pressed",String(x===b)))));</script><script>
-function updateProductRail(){const rail=document.getElementById('productsGrid');if(!rail)return;const isGrid=rail.classList.contains('grid-view');document.getElementById('previousProducts').hidden=isGrid;document.getElementById('nextProducts').hidden=isGrid;const distance=Math.abs(rail.scrollLeft),max=rail.scrollWidth-rail.clientWidth;document.getElementById('previousProducts').disabled=distance<2;document.getElementById('nextProducts').disabled=distance>=max-2;}
+function updateProductRail(){const rail=document.getElementById('productsGrid');if(!rail)return;const isGrid=rail.classList.contains('grid-view');document.getElementById('previousProducts').hidden=isGrid;document.getElementById('nextProducts').hidden=isGrid;if(isGrid)return;const distance=Math.abs(rail.scrollLeft),max=rail.scrollWidth-rail.clientWidth;document.getElementById('previousProducts').disabled=distance<2;document.getElementById('nextProducts').disabled=distance>=max-2;}
 (()=>{const rail=document.getElementById('productsGrid');const step=()=>rail.querySelector('.product')?.getBoundingClientRect().width+24||350;document.getElementById('nextProducts').onclick=()=>rail.scrollBy({left:-step(),behavior:'smooth'});document.getElementById('previousProducts').onclick=()=>rail.scrollBy({left:step(),behavior:'smooth'});rail.addEventListener('scroll',updateProductRail,{passive:true});window.addEventListener('resize',updateProductRail);updateProductRail()})();
 </script><script>
 (function(){const rail=document.getElementById('productsGrid');const large=document.getElementById('viewRail');const grid=document.getElementById('viewGrid');function setView(mode){const isGrid=mode==='grid';document.getElementById('currentViewLabel').textContent=isGrid?'عرض شبكي':'بطاقات كبيرة';rail.classList.toggle('grid-view',isGrid);large.setAttribute('aria-pressed',String(!isGrid));grid.setAttribute('aria-pressed',String(isGrid));try{sessionStorage.setItem('woodela_review_view_v2',mode)}catch{}updateProductRail()};large.onclick=()=>setView('rail');grid.onclick=()=>setView('grid');let saved;try{saved=sessionStorage.getItem('woodela_review_view_v2')}catch{}setView(saved==='rail'?'rail':'grid')})();
