@@ -32,3 +32,30 @@
     bottom:calc(65px + env(safe-area-inset-bottom,0px));
   }
 }
+
+/* WOODELA motion preview: progressive enhancement, no external dependencies. */
+@media (prefers-reduced-motion: no-preference) {
+  .featured-actions .add, .card-purchase .add, .warm-detail .buy {
+    transition: transform 150ms ease, background-color 180ms ease;
+  }
+  .featured-actions .add:not(:disabled):active,
+  .card-purchase .add:not(:disabled):active,
+  .warm-detail .buy:not(:disabled):active { transform: scale(.98); }
+  .collection-card-photo img, .related-card img {
+    transition: transform 280ms ease-out;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .collection-card-photo:hover img, .related-card:hover img { transform: scale(1.025); }
+  }
+  .original-dialog[open] { animation: wd-dialog-enter 180ms ease-out; }
+  @keyframes wd-dialog-enter {
+    from { opacity: .75; transform: translateY(5px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .featured-actions .add, .card-purchase .add, .warm-detail .buy,
+  .collection-card-photo img, .related-card img, .original-dialog {
+    animation: none !important; transition: none !important;
+  }
+}
