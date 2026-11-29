@@ -1,0 +1,74 @@
+name: Cloudflare preview build
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths:
+      - cloudflare/**
+      - scripts/build_cloudflare.py
+      - scripts/apps-script/**
+      - scripts/test_cloudflare.cjs
+      - .github/workflows/cloudflare-preview.yml
+permissions:
+  contents: read
+jobs:
+  verify-preview:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and check staged files
+        run: |
+          python -m pip install Pillow==13.0.0
+          python scripts/test_store.py
+          python scripts/build_cloudflare.py
+          node scripts/test_cloudflare.cjs
+      - name: Verify routes and preview isolation in Wrangler
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          npx --yes --package=wrangler@4.169.1 wrangler dev --config cloudflare/wrangler.toml --ip 127.0.0.1 --port 4185 >"$RUNNER_TEMP/wrangler.log" 2>&1 &
+          trap 'kill "$!" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            if curl -fsS http://127.0.0.1:4185/ -o /dev/null; then break; fi
+            sleep 1
+          done
+          python - <<'PY' || { cat "$RUNNER_TEMP/wrangler.log"; exit 1; }
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          host = 'http://127.0.0.1:4185'
+          paths = ['/', '/wooden-trays.html', '/wooden-snack-boxes.html']
+          paths += ['/products/' + p.name for p in Path('products').glob('*.html')]
+          assert len(paths) == 14
+          for path in paths:
+              with urlopen(host + path, timeout=5) as response:
+                  assert response.status == 200 and response.url == host + path, path
+                  assert 'noindex' in response.headers['X-Robots-Tag'], path
+                  page = response.read().decode()
+                  assert f'https://woodela.com{path}' in page, path
+                  if path == '/':
+                      assert 'const GOOGLE_SHEETS_WEBAPP_URL="";' in page
+          for path in ['/woodela-qa.html', '/index-9.html', '/docs/release-review.md']:
+              try:
+                  urlopen(host + path, timeout=5)
+              except HTTPError as error:
+                  assert error.code == 404, path
+              else:
+                  raise AssertionError(f'Unexpected published file: {path}')
+          print('Verified all 14 exact public routes, noindex and preview exclusion.')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: woodela-cloudflare-preview
+          path: |
+            dist/cloudflare
+            cloudflare
+          retention-days: 2
