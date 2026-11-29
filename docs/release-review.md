@@ -34,3 +34,10 @@ Lighthouse 13.6.0 lab runs against the static build. Accessibility, best practic
 ## Release gate
 
 Ready for owner review in PR #5. The editor-trigger test verified real Google Sheets writes and status retrieval. It did not request the web app over HTTP. The private editor-bound script cannot access its active spreadsheet when served as a web app. Complete an HTTP end-to-end checkout from preview against a dedicated staging deployment with isolated storage before publishing. Production merge and deployment require owner approval.
+
+## Publishing and rollback
+
+1. Complete HTTP staging checkout with a development-only storefront copy. Use the owner-only Apps Script deployment and the dedicated test spreadsheet. Confirm server totals for paid and free shipping, the duplicate and network recovery cases, and the WhatsApp message. Verify the staging identifier is absent from the storefront diff and run Store checks.
+2. Record the current production commit and verify it matches the live Pages deployment. Review PR #5 and obtain explicit owner approval. Merge the approved PR and monitor GitHub Pages. Keep the production Apps Script deployment and sheet configuration in place.
+3. After Pages reports success, verify the public HTTPS homepage, representative product details, cart math and policies. Check the production service's read-only health response. Avoid submitting synthetic orders or sending WhatsApp messages from production.
+4. If the release breaks buying or deployment, revert the PR's merge through GitHub and let Pages rebuild from the previously verified source. Recheck the live URLs and read-only service health. Preserve all order rows and review any pending order by its request identifier before retrying.
