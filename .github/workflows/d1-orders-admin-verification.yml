@@ -1,0 +1,124 @@
+name: Verify hosted QA order and CSV
+on:
+  push:
+    branches: [qa/d1-orders]
+    paths: [.github/workflows/d1-orders-admin-verification.yml]
+permissions:
+  statuses: write
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/qa/d1-orders'
+    concurrency:
+      group: woodela-hosted-d1-qa
+      cancel-in-progress: false
+    steps:
+      - name: Verify only the known synthetic order
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
+          CF_ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          QA_ADMIN: ${{ secrets.WOODELA_QA_ORDERS_ADMIN_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          result=failure
+          trap 'gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$result" -f context="qa/d1-managed-checkout" -f description="Hosted duplicate, CSV and credential cleanup checks" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null' EXIT
+          python - <<'PY'
+          import csv, io, json, os, re, secrets, time
+          from concurrent.futures import ThreadPoolExecutor
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+
+          account = os.environ['CF_ACCOUNT']
+          token = os.environ['CF_TOKEN']
+          if not re.fullmatch(r'[0-9a-fA-F]{32}', account) or not token:
+              raise SystemExit('QA deployment credentials unavailable')
+          api = f'https://api.cloudflare.com/client/v4/accounts/{account}'
+          db = '1e420226-9e52-4de5-ad14-f625731a3c7f'
+          origin = 'https://woodela-qa.fluff-peanut.workers.dev'
+          binding = 'QA_ORDERS_ADMIN_TOKEN'
+          endpoint = '/workers/scripts/woodela-qa/secrets'
+
+          def request(url, method='GET', headers=None, body=None):
+              try:
+                  with urlopen(Request(url, data=body, headers=headers or {}, method=method), timeout=12) as r:
+                      return r.status, r.read()
+              except HTTPError as e:
+                  return e.code, b''
+
+          def cloud(path, method='GET', data=None):
+              status, body = request(api + path, method,
+                  {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'},
+                  json.dumps(data).encode() if data is not None else None)
+              if not 200 <= status < 300:
+                  raise RuntimeError(f'Cloudflare QA API {method} failed with HTTP {status}')
+              if not body:
+                  return None
+              payload = json.loads(body)
+              if payload.get('success') is not True:
+                  raise RuntimeError(f'Cloudflare QA API {method} did not confirm success')
+              return payload.get('result')
+
+          def known_row():
+              result = cloud(f'/d1/database/{db}/query', 'POST', {
+                  'sql': "SELECT rid,cart,delivery FROM orders WHERE 'WD-' || order_day || '-' || (1000 + seq) = ?",
+                  'params': ['WD-261130-1001']})
+              rows = result[0]['results']
+              if len(rows) != 1:
+                  raise RuntimeError('Expected one stored synthetic QA order')
+              return rows[0]
+
+          row = known_row()
+          cart = json.loads(row['cart'])
+          delivery = json.loads(row['delivery'])
+          if not delivery[-1].startswith('طلب QA وهمي'):
+              raise SystemExit('Stored record is not the expected synthetic test order')
+          fields = dict(zip(['customer_name','mobile','governorate','city','address','notes'], delivery))
+          fields.update(request_id=row['rid'], expected_total=cart[-1],
+                        items=json.dumps({'lines':[{'sku': sku, 'qty': quantity} for sku, quantity in json.loads(cart[1]).items()]}))
+          headers = {'Origin': origin, 'Content-Type': 'application/x-www-form-urlencoded'}
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              outcomes = list(pool.map(lambda _: request(origin + '/qa-orders','POST',headers,urlencode(fields).encode())[0], range(4)))
+          if outcomes != [204]*4:
+              raise RuntimeError(f'Unexpected QA idempotency responses: {outcomes}')
+          result = cloud(f'/d1/database/{db}/query', 'POST', {
+              'sql':'SELECT count(*) AS copies FROM orders WHERE rid = ?', 'params':[row['rid']]})
+          if result[0]['results'][0]['copies'] != 1 or known_row() != row:
+              raise RuntimeError('QA replay changed the original row or created a second copy')
+          print('Hosted D1: four simultaneous retries, one unchanged row')
+
+          admin = os.environ.get('QA_ADMIN', '')
+          temporary = False
+          if not admin:
+              names = {item['name'] for item in cloud(endpoint)}
+              if binding in names:
+                  raise SystemExit('Existing Worker admin secret preserved; matching GitHub QA secret is required for the CSV test')
+              admin = secrets.token_hex(32)
+              print('::add-mask::' + admin)
+              cloud(endpoint, 'PUT', {'name': binding, 'type': 'secret_text', 'text': admin})
+              temporary = True
+          try:
+              path = origin + '/qa-admin/orders.csv'
+              if request(path)[0] != 403:
+                  raise RuntimeError('Anonymous CSV did not return 403')
+              for delay in (0, 3, 6):
+                  if delay: time.sleep(delay)
+                  status, contents = request(path, headers={'Authorization':'Bearer ' + admin})
+                  if status == 200: break
+                  if status != 403: break
+              if status != 200:
+                  raise RuntimeError(f'Authenticated QA CSV failed with HTTP {status}')
+              records = list(csv.DictReader(io.StringIO(contents.decode('utf-8-sig'))))
+              matching = [item for item in records if item['request_id'] == row['rid']]
+              expected = dict(zip(['customer_name','mobile','governorate','city','address','notes'], delivery))
+              if len(matching) != 1 or any(matching[0].get(k) != v for k,v in expected.items()) or matching[0].get('total') != str(cart[-1]):
+                  raise RuntimeError('QA CSV did not match the saved synthetic order')
+              print('Authenticated CSV matched all synthetic delivery fields and total; anonymous access rejected')
+          finally:
+              if temporary:
+                  cloud(endpoint + '/' + binding, 'DELETE')
+                  print('Temporary QA admin credential removed')
+          PY
+          result=success
