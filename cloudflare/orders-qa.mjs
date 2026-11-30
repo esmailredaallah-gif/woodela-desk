@@ -8,22 +8,32 @@ const ridPattern = /^[A-Za-z0-9-]{10,100}$/;
 const headers = { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' };
 const sheetsConfigured = env => Boolean(env.GOOGLE_QA_SERVICE_EMAIL && env.GOOGLE_QA_PRIVATE_KEY ||
   (env.QA_ORIGIN === 'http://127.0.0.1:4181' && env.QA_SHEETS_ACCESS_TOKEN));
+const d1Ready = env => Boolean(env.QA_D1 && env.QA_TURNSTILE_SECRET && env.QA_TURNSTILE_SITE_KEY);
+const checkoutReady = env => env.QA_D1 ? d1Ready(env) : sheetsConfigured(env);
 const rejected = 'تعذر تسجيل الطلب. راجع البيانات والتحقق الأمني ثم حاول مرة أخرى.';
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname === '/qa-admin/orders' || url.pathname === '/qa-admin/orders.csv') {
+      if (url.origin !== env.QA_ORIGIN || !env.QA_D1) return new Response(null, { status: 404, headers });
+      return adminOrders(request, env);
+    }
     if (url.pathname === endpoint) {
-      if (!sheetsConfigured(env) || !env.QA_TURNSTILE_SECRET ||
+      if (!checkoutReady(env) || !env.QA_TURNSTILE_SECRET ||
           url.origin !== env.QA_ORIGIN ||
           (request.method === 'POST' && request.headers.get('Origin') !== url.origin)) {
         return new Response(null, { status: 403, headers });
+      }
+      if (env.QA_D1) {
+        try { return await new QaOrders(null, env).fetch(request); }
+        catch { return new Response(null, { status: 503, headers }); }
       }
       return env.QA_ORDERS.get(env.QA_ORDERS.idFromName(env.QA_SHEETS_TAB || 'unconfigured')).fetch(request);
     }
     const response = await storefront.fetch(request, env);
     if (url.pathname !== '/' || request.method !== 'GET' || !response.ok ||
-        url.origin !== env.QA_ORIGIN || !sheetsConfigured(env) || !env.QA_TURNSTILE_SITE_KEY) {
+        url.origin !== env.QA_ORIGIN || !checkoutReady(env) || !env.QA_TURNSTILE_SITE_KEY) {
       return response;
     }
     const html = (await response.text())
@@ -38,6 +48,11 @@ export default {
 
 export class QaOrders {
   constructor(state, env) {
+    this.env = env;
+    if (env.QA_D1) {
+      this.db = env.QA_D1.withSession('first-primary');
+      return;
+    }
     this.state = state;
     this.env = env;
     this.sql = state.storage.sql;
@@ -59,7 +74,7 @@ export class QaOrders {
           !/^woodelaStatus_[A-Za-z0-9_]{10,130}$/.test(callback)) {
         return new Response(null, { status: 400, headers });
       }
-      const row = this.find(rid);
+      const row = await this.find(rid);
       const result = { source, request_id: rid, ok: null, pending: true };
       if (row?.done) Object.assign(result, {
         ok: true, pending: false, order_number: row.number, total: JSON.parse(row.cart).at(-1),
@@ -100,14 +115,33 @@ export class QaOrders {
     } catch {
       return this.reject();
     }
-    let row = this.find(rid);
+    let row = await this.find(rid);
     if (row && row.cart !== cart) return new Response(null, { status: 409, headers });
     if (row?.done) return new Response(null, { status: 204, headers });
     if (!row) {
       try {
-        if (!await this.verify(data.get('turnstile_token'))) return this.reject();
+        if (!await this.verify(data.get('turnstile_token'))) {
+          // An overlapping retry can consume the token before this request verifies it.
+          const saved = this.db ? await this.find(rid) : null;
+          if (!saved) return this.reject();
+          return new Response(null, { status: saved.cart === cart ? 204 : 409, headers });
+        }
       } catch {
         return new Response(null, { status: 503, headers });
+      }
+      if (this.db) {
+        try {
+          const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Africa/Cairo' }).format(new Date());
+          const [, saved] = await this.db.batch([
+            this.db.prepare(`INSERT INTO orders (rid, cart, delivery, order_day)
+              VALUES (?, ?, ?, ?) ON CONFLICT (rid) DO NOTHING`)
+              .bind(rid, cart, JSON.stringify(delivery), day.slice(2).replaceAll('-', '')),
+            this.orderStatement(rid),
+          ]);
+          return new Response(null, { status: saved.results[0]?.cart === cart ? 204 : 409, headers });
+        } catch {
+          return new Response(null, { status: 503, headers });
+        }
       }
       row = this.state.storage.transactionSync(() => {
         const existing = this.find(rid);
@@ -131,7 +165,14 @@ export class QaOrders {
     return new Response(null, { status: 204, headers });
   }
 
+  orderStatement(rid) {
+    return this.db.prepare(`SELECT cart, 1 AS done,
+      'WD-' || order_day || '-' || (1000 + seq) AS number
+      FROM orders WHERE rid = ?`).bind(rid);
+  }
+
   find(rid) {
+    if (this.db) return this.orderStatement(rid).first();
     return this.sql.exec('SELECT seq, cart, number, done FROM orders WHERE rid=?', rid).toArray()[0];
   }
 
@@ -187,4 +228,47 @@ export class QaOrders {
     return data.success === true && ((dummy && new URL(this.env.QA_ORIGIN).hostname === '127.0.0.1') ||
       (data.action === 'checkout' && data.hostname === new URL(this.env.QA_ORIGIN).hostname));
   }
+}
+
+async function adminOrders(request, env) {
+  const expected = env.QA_ORDERS_ADMIN_TOKEN;
+  const supplied = request.headers.get('Authorization')?.match(/^Bearer ([A-Za-z0-9_-]{32,128})$/)?.[1];
+  if (!expected || !/^[A-Za-z0-9_-]{32,128}$/.test(expected) || !supplied) {
+    return new Response(null, { status: 403, headers });
+  }
+  const encoder = new TextEncoder();
+  const digest = value => crypto.subtle.digest('SHA-256', encoder.encode(value));
+  const [left, right] = (await Promise.all([digest(expected), digest(supplied)])).map(buffer => new Uint8Array(buffer));
+  let difference = 0;
+  for (let i = 0; i < left.length; i++) difference |= left[i] ^ right[i];
+  if (difference) return new Response(null, { status: 403, headers });
+  if (request.method !== 'GET') return new Response(null, { status: 405, headers });
+
+  const url = new URL(request.url);
+  const after = url.searchParams.get('after') ?? '0';
+  if (!/^\d{1,15}$/.test(after)) return new Response(null, { status: 400, headers });
+  const pageSize = 500;
+  const { results } = await env.QA_D1.prepare(`SELECT seq, rid, cart, delivery, created_at,
+    'WD-' || order_day || '-' || (1000 + seq) AS number
+    FROM orders WHERE seq > ? ORDER BY seq LIMIT ?`).bind(Number(after), pageSize + 1).all();
+  const columns = ['order_number', 'request_id', 'created_at', 'items', 'subtotal', 'shipping', 'total',
+    'customer_name', 'mobile', 'governorate', 'city', 'address', 'notes'];
+  const records = results.slice(0, pageSize).map(row =>
+    [row.number, row.rid, row.created_at, ...JSON.parse(row.cart).slice(1), ...JSON.parse(row.delivery)]);
+  const next = results.length > pageSize ? results[pageSize - 1].seq : null;
+  if (url.pathname.endsWith('.csv')) {
+    const csvCell = value => {
+      const string = String(value);
+      const safe = typeof value === 'string' && /^[\s\uFEFF]*[=+@-]/u.test(string) ? "'" + string : string;
+      return '"' + safe.replaceAll('"', '""') + '"';
+    };
+    const csv = [columns, ...records].map(row => row.map(csvCell).join(',')).join('\r\n') + '\r\n';
+    return new Response('\uFEFF' + csv, { headers: { ...headers,
+      'X-Content-Type-Options': 'nosniff', 'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="woodela-qa-orders.csv"',
+      ...(next === null ? {} : { 'X-Next-Cursor': String(next) }),
+    } });
+  }
+  return Response.json({ next, orders: records.map(row =>
+    Object.fromEntries(columns.map((column, i) => [column, row[i]]))) }, { headers });
 }
