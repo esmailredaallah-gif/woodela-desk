@@ -30,6 +30,7 @@ const { chromium } = require('playwright');
       await page.locator('#buyerCity').selectOption({ index: 1 });
       await page.locator('#buyerDistrict').fill('مدينة الاختبار');
       await page.locator('#buyerAddress').fill('عنوان تجربة داخلي فقط');
+      if (worker) await page.locator('#buyerNote').fill('ملاحظات وهمية للاختبار');
       await page.locator('#privacyConfirm').check();
       await page.waitForFunction(() => document.querySelector('[name="cf-turnstile-response"]')?.value, undefined, {timeout:30000});
       const sent = page.waitForResponse(r => r.url().endsWith('/qa-orders') && r.request().method() === 'POST');

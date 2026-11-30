@@ -1,17 +1,20 @@
 import storefront from './worker.mjs';
+import { googleTokenProvider } from './google-token.mjs';
 import { createQaSheets } from './sheets-qa.mjs';
 
 const endpoint = '/qa-orders';
 const source = 'woodela-order-backend';
 const ridPattern = /^[A-Za-z0-9-]{10,100}$/;
 const headers = { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' };
+const sheetsConfigured = env => Boolean(env.GOOGLE_QA_SERVICE_EMAIL && env.GOOGLE_QA_PRIVATE_KEY ||
+  (env.QA_ORIGIN === 'http://127.0.0.1:4181' && env.QA_SHEETS_ACCESS_TOKEN));
 const rejected = 'تعذر تسجيل الطلب. راجع البيانات والتحقق الأمني ثم حاول مرة أخرى.';
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === endpoint) {
-      if (!env.QA_SHEETS_ACCESS_TOKEN || !env.QA_TURNSTILE_SECRET ||
+      if (!sheetsConfigured(env) || !env.QA_TURNSTILE_SECRET ||
           url.origin !== env.QA_ORIGIN ||
           (request.method === 'POST' && request.headers.get('Origin') !== url.origin)) {
         return new Response(null, { status: 403, headers });
@@ -20,7 +23,7 @@ export default {
     }
     const response = await storefront.fetch(request, env);
     if (url.pathname !== '/' || request.method !== 'GET' || !response.ok ||
-        url.origin !== env.QA_ORIGIN || !env.QA_SHEETS_ACCESS_TOKEN || !env.QA_TURNSTILE_SITE_KEY) {
+        url.origin !== env.QA_ORIGIN || !sheetsConfigured(env) || !env.QA_TURNSTILE_SITE_KEY) {
       return response;
     }
     const html = (await response.text())
@@ -38,6 +41,9 @@ export class QaOrders {
     this.state = state;
     this.env = env;
     this.sql = state.storage.sql;
+    this.getToken = env.GOOGLE_QA_SERVICE_EMAIL && env.GOOGLE_QA_PRIVATE_KEY
+      ? googleTokenProvider(env.GOOGLE_QA_SERVICE_EMAIL, env.GOOGLE_QA_PRIVATE_KEY)
+      : async () => env.QA_SHEETS_ACCESS_TOKEN;
     this.sql.exec(`CREATE TABLE IF NOT EXISTS orders (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, rid TEXT UNIQUE NOT NULL,
       cart TEXT NOT NULL, number TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0
@@ -84,8 +90,13 @@ export class QaOrders {
     const rid = data.get('request_id') ?? '';
     if (!ridPattern.test(rid)) return new Response(null, { status: 400, headers });
     let cart;
+    let delivery;
     try {
-      cart = await this.quote(data);
+      delivery = this.delivery(data);
+      const quote = await this.quote(data);
+      const fingerprint = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(delivery)));
+      const hex = Array.from(new Uint8Array(fingerprint), byte => byte.toString(16).padStart(2, '0')).join('');
+      cart = JSON.stringify([hex, ...quote]);
     } catch {
       return this.reject();
     }
@@ -111,8 +122,8 @@ export class QaOrders {
     if (row.cart !== cart) return new Response(null, { status: 409, headers });
     try {
       // Fixed address makes duplicate writes and retries after uncertain delivery safe.
-      await createQaSheets(this.env.QA_SHEETS_ACCESS_TOKEN, this.env.QA_SHEETS_TAB)
-        .writeAndVerify(row.seq + 1, [row.number, rid, ...JSON.parse(row.cart)]);
+      await createQaSheets(this.getToken, this.env.QA_SHEETS_TAB)
+        .writeAndVerify(row.seq + 1, [row.number, rid, ...JSON.parse(row.cart).slice(1), ...delivery]);
       this.sql.exec('UPDATE orders SET done=1 WHERE rid=?', rid);
     } catch {
       return new Response(null, { status: 503, headers });
@@ -127,6 +138,18 @@ export class QaOrders {
   reject() {
     // Never let failed submissions create durable records at arbitrary request IDs.
     return new Response(null, { status: 422, headers });
+  }
+
+  delivery(data) {
+    const [name, mobile, governorate, city, address, notes] =
+      ['customer_name', 'mobile', 'governorate', 'city', 'address', 'notes']
+        .map(field => (data.get(field) ?? '').trim());
+    if (name.length < 3 || name.length > 100 || !/^01[0125][0-9]{8}$/.test(mobile) ||
+        governorate.length < 2 || governorate.length > 50 || city.length < 2 || city.length > 100 ||
+        address.length < 10 || address.length > 300 || notes.length > 300) {
+      throw new Error('Invalid delivery details');
+    }
+    return [name, mobile, governorate, city, address, notes];
   }
 
   async quote(data) {
@@ -150,7 +173,7 @@ export class QaOrders {
     const shipping = subtotal >= 1000 ? 0 : 60;
     const total = subtotal + shipping;
     if (units > 50 || Number(data.get('expected_total')) !== total) throw new Error('Invalid total');
-    return JSON.stringify([JSON.stringify(Object.fromEntries([...quantities].sort())), subtotal, shipping, total]);
+    return [JSON.stringify(Object.fromEntries([...quantities].sort())), subtotal, shipping, total];
   }
 
   async verify(token) {
@@ -161,7 +184,7 @@ export class QaOrders {
     if (!result.ok) throw new Error('Turnstile unavailable');
     const data = await result.json();
     const dummy = this.env.QA_TURNSTILE_SECRET === '1x0000000000000000000000000000000AA';
-    return data.success === true && (dummy ||
+    return data.success === true && ((dummy && new URL(this.env.QA_ORIGIN).hostname === '127.0.0.1') ||
       (data.action === 'checkout' && data.hostname === new URL(this.env.QA_ORIGIN).hostname));
   }
 }

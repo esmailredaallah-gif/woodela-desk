@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [develop]
-    paths: [.github/workflows/worker-orders-qa.yml]
+    paths: [.github/workflows/worker-orders-qa.yml, cloudflare/orders-qa.mjs, cloudflare/google-token.mjs]
 permissions: {}
 jobs:
   orders:

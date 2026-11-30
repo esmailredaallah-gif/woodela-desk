@@ -44,7 +44,8 @@ globalThis.fetch = async (url, options) => {
 };
 
 function post(id, token = 'valid', total = '495', qty = 1) {
-  const body = new URLSearchParams({ request_id: id, turnstile_token: token, expected_total: total,
+  const body = new URLSearchParams({ request_id: id, turnstile_token: token, expected_total: total, customer_name: 'اسم تجريبي', mobile: '01000000000',
+    governorate: 'القاهرة', city: 'مدينة الاختبار', address: 'عنوان تجربة داخلي فقط',
     items: JSON.stringify({ lines: [{ sku: 'sample', qty }] }) });
   return orders.fetch(new Request(env.QA_ORIGIN + '/qa-orders', { method: 'POST', body }));
 }
@@ -72,3 +73,34 @@ try {
   globalThis.fetch = externalFetch;
   db.close();
 }
+
+const { generateKeyPairSync, verify } = await import('node:crypto');
+const { googleTokenProvider } = await import('../cloudflare/google-token.mjs');
+const { createQaSheets } = await import('../cloudflare/sheets-qa.mjs');
+const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+let clock = Date.now();
+let issued = 0;
+const row = ['WD-261130-1001', 'attempt-00001', '{}', 435, 60, 495,
+  'اسم تجريبي', '01000000000', 'القاهرة', 'مدينة الاختبار', 'عنوان تجربة داخلي فقط', ''];
+const tokenProvider = googleTokenProvider('qa@example.invalid', privateKey.export({ type: 'pkcs8', format: 'pem' }), {
+  now: () => clock,
+  fetcher: async (url, options) => {
+    assert.equal(url, 'https://oauth2.googleapis.com/token');
+    const [header, payload, signature] = options.body.get('assertion').split('.');
+    assert.ok(verify('sha256', Buffer.from(header + '.' + payload), publicKey, Buffer.from(signature, 'base64url')));
+    return Response.json({ access_token: 'qa-token-' + ++issued, expires_in: 3600 });
+  },
+});
+assert.deepEqual(await Promise.all([tokenProvider(), tokenProvider()]), ['qa-token-1', 'qa-token-1']);
+clock += 3601 * 1000;
+assert.equal(await tokenProvider(), 'qa-token-2');
+const adapter = createQaSheets(tokenProvider, 'Worker QA 1-1', async (url, options) => {
+  assert.match(decodeURIComponent(url), /A2:L2/);
+  if (options.headers.Authorization === 'Bearer qa-token-2') return new Response(null, { status: 401 });
+  assert.equal(options.headers.Authorization, 'Bearer qa-token-3');
+  if (options.method === 'PUT') assert.deepEqual(JSON.parse(options.body).values, [row]);
+  return Response.json({ values: [row] });
+});
+await adapter.writeAndVerify(2, row);
+assert.equal(issued, 3);
+console.log('Google access token renewed on expiry and HTTP 401; the same row was written and verified.');
