@@ -60,41 +60,89 @@ jobs:
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
 
   cloudflare:
+    needs: d1
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 9
     if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/qa/d1-orders'
+    concurrency:
+      group: woodela-hosted-d1-qa
+      cancel-in-progress: false
     steps:
-      - name: Check existing Cloudflare D1 access
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build storefront
+        run: |
+          python3 -m pip install Pillow==13.0.0
+          python3 scripts/build_cloudflare.py
+          npm install --prefix "$RUNNER_TEMP/qa-tools" --no-audit --no-fund --no-save wrangler@4.169.1
+      - name: Provision, migrate and deploy only hosted QA
         env:
           CF_TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
           CF_ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
           GH_TOKEN: ${{ github.token }}
+          WRANGLER_SEND_METRICS: 'false'
         run: |
           set -eu
-          state=error
-          outcome='D1 authorization check did not finish'
+          state=failure
+          stage='Validating existing QA credentials'
           report() {
             gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
-              -f state="$state" -f context="qa/d1-cloudflare" -f description="$outcome" \
+              -f state="$state" -f context="qa/d1-hosted" -f description="$stage" \
               -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
           }
           trap report EXIT
-          if [ -z "$CF_TOKEN" ] || [ -z "$CF_ACCOUNT" ]; then
-            outcome='Existing QA token or account ID is unavailable on this branch'
-            exit 1
+          test -n "$CF_TOKEN"
+          [[ "$CF_ACCOUNT" =~ ^[a-fA-F0-9]{32}$ ]]
+          name=woodela-orders-d1-qa
+          endpoint="https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/d1/database"
+          stage='Listing the exact QA database'
+          curl --fail-with-body -sS --max-time 20 -H "Authorization: Bearer $CF_TOKEN" \
+            "$endpoint?name=$name" -o "$RUNNER_TEMP/qa-d1.json"
+          count="$(jq -er --arg name "$name" 'select(.success) | [.result[] | select(.name == $name)] | length' "$RUNNER_TEMP/qa-d1.json")"
+          if [ "$count" = 0 ]; then
+            stage='Creating the dedicated Cloudflare D1 QA database'
+            curl --fail-with-body -sS --max-time 30 -X POST -H "Authorization: Bearer $CF_TOKEN" \
+              -H 'Content-Type: application/json' --data '{"name":"woodela-orders-d1-qa"}' \
+              "$endpoint" -o "$RUNNER_TEMP/qa-d1.json"
+            database="$(jq -er --arg name "$name" 'select(.success) | .result | select(.name == $name) | .uuid' "$RUNNER_TEMP/qa-d1.json")"
+          else
+            test "$count" = 1
+            database="$(jq -er --arg name "$name" '.result[] | select(.name == $name) | .uuid' "$RUNNER_TEMP/qa-d1.json")"
           fi
-          if [[ ! "$CF_ACCOUNT" =~ ^[a-fA-F0-9]{32}$ ]]; then
-            outcome='Existing QA account ID has an unexpected format'
-            exit 1
-          fi
-          code="$(curl -sS --max-time 15 -o "$RUNNER_TEMP/d1-list.json" -w '%{http_code}' \
-            -H "Authorization: Bearer $CF_TOKEN" \
-            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/d1/database?name=woodela-orders-d1-qa")"
-          if [ "$code" != 200 ] || ! jq -e '.success == true and (.result | type == "array")' "$RUNNER_TEMP/d1-list.json" >/dev/null; then
-            state=failure
-            outcome="Cloudflare rejected QA D1 list (HTTP $code)"
-            exit 1
-          fi
-          count="$(jq '[.result[] | select(.name == "woodela-orders-d1-qa")] | length' "$RUNNER_TEMP/d1-list.json")"
+          [[ "$database" =~ ^[a-fA-F0-9-]{36}$ ]]
+          echo "QA database UUID: $database" >> "$GITHUB_STEP_SUMMARY"
+          config=cloudflare/wrangler.orders-d1-hosted.ci.toml
+          sed -e 's/^name = "woodela-d1-qa-local"$/name = "woodela-qa"/' \
+            -e 's/^workers_dev = false$/workers_dev = true/' \
+            -e "s/00000000-0000-0000-0000-000000000000/$database/" \
+            cloudflare/wrangler.orders-d1-local.toml > "$config"
+          cat >> "$config" <<'TOML'
+
+          [vars]
+          QA_ORIGIN = "https://woodela-qa.fluff-peanut.workers.dev"
+          QA_TURNSTILE_SITE_KEY = "0x4AAAAAAGaMEBEtuGx7J6xk"
+          TOML
+          sed -i '/^preview_urls =/a keep_vars = true' "$config"
+          export CLOUDFLARE_API_TOKEN="$CF_TOKEN" CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT"
+          wrangler="$RUNNER_TEMP/qa-tools/node_modules/.bin/wrangler"
+          stage='Applying the schema to the hosted D1 QA database'
+          "$wrangler" d1 migrations apply "$name" --remote --config "$config"
+          stage='Deploying the existing QA Worker'
+          "$wrangler" deploy --config "$config"
+          unset CF_TOKEN CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+          stage='Checking the hosted QA storefront'
+          origin=https://woodela-qa.fluff-peanut.workers.dev
+          curl -fsS --max-time 20 "$origin/" -o "$RUNNER_TEMP/qa-home.html"
+          stage='Checking unauthenticated administrative CSV is denied'
+          code="$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' "$origin/qa-admin/orders.csv")"
+          test "$code" = 403
           state=success
-          outcome="Existing QA token can list D1; exact QA databases found: $count"
+          if grep -Fq 'const GOOGLE_SHEETS_WEBAPP_URL="/qa-orders";' "$RUNNER_TEMP/qa-home.html"; then
+            stage='Hosted QA deployed; checkout enabled and unauthenticated CSV denied'
+          else
+            stage='Hosted QA deployed; checkout disabled until QA Turnstile secret is set'
+          fi
