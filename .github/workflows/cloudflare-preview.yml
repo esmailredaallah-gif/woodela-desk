@@ -126,4 +126,10 @@ jobs:
           fi
           npx --yes --package=wrangler@4.169.1 wrangler deploy --config cloudflare/wrangler.toml
           unset CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
-          python "$RUNNER_TEMP/check-woodela-preview.py" https://woodela-qa.fluff-peanut.workers.dev
+          for attempt in 1 2 3; do
+            if python "$RUNNER_TEMP/check-woodela-preview.py" https://woodela-qa.fluff-peanut.workers.dev; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 5; fi
+          done
+          exit 1
