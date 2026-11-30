@@ -117,7 +117,9 @@ jobs:
             dist/cloudflare
             cloudflare
           retention-days: 2
+      # The D1 QA branch now owns woodela-qa deployments.
       - name: Deploy and verify the existing QA Worker
+        if: ${{ false }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
