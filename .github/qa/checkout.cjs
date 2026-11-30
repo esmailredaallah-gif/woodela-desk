@@ -30,6 +30,7 @@ const { chromium } = require('playwright');
       await page.locator('#buyerDistrict').fill('مدينة الاختبار');
       await page.locator('#buyerAddress').fill('عنوان تجربة داخلي فقط');
       await page.locator('#privacyConfirm').check();
+      await page.waitForFunction(() => document.querySelector('[name="cf-turnstile-response"]')?.value, undefined, {timeout:30000});
       const sent = page.waitForResponse(r => r.url().endsWith('/qa-orders') && r.request().method() === 'POST');
       await page.locator('#sendOrder').click();
       const original = await sent;
@@ -57,6 +58,14 @@ const { chromium } = require('playwright');
         headers: { origin, 'content-type': 'application/x-www-form-urlencoded' },
       });
       assert.equal(rejected.status(), 400);
+      const missing = new URLSearchParams(payload);
+      missing.set('request_id', 'qa-missing-' + extra);
+      missing.delete('turnstile_token');
+      const forged = await context.request.post(origin + '/qa-orders', {
+        data: missing.toString(),
+        headers: { origin, 'content-type': 'application/x-www-form-urlencoded' },
+      });
+      assert.equal(forged.status(), 400);
       assert(failedStatus);
       console.log(`Sheet write and readback verified: ${number}; shipping ${shipping} EGP; total ${total} EGP`);
       await context.close();

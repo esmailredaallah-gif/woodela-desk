@@ -39,3 +39,27 @@ The isolated Sheets test verifies genuine writes, server pricing, duplicate hand
 The candidate `scripts/apps-script/turnstile.gs` adds server-side validation with managed-mode Turnstile Free. It checks success, exact hostname and checkout action, rejects missing/oversized tokens and fails closed on provider/network errors. Test the whole integration with Cloudflare dummy keys and a separate spreadsheet. The current storefront never enables this candidate on production. Before activating it, put the secret in Apps Script Script Properties, render the managed widget on checkout with action `checkout`, send the token in the POST body, and invoke verification at the existing write path itself. For idempotent retries, match an already verified request ID and request fingerprint first, and validate a fresh token before the first write only. Confirmation/status stays read-only. Enforce this at the existing public Apps Script entry point so the browser and alternate entry points share the same check. Existing validation of catalogue prices, shipping and order limits remains authoritative. A separate edge rate limit is useful only for traffic traversing that edge and does not replace server validation. Review quota load and false positives before a live rollout.
 
 References: [Workers asset pricing and limits](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/), [Workers limits](https://developers.cloudflare.com/workers/platform/limits/), [Pages limits](https://developers.cloudflare.com/pages/platform/limits/), [Cloudflare terms](https://www.cloudflare.com/terms/), [Workers HTML routes](https://developers.cloudflare.com/workers/static-assets/routing/advanced/html-handling/), [Turnstile validation](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/), [Cloudflare DNS migration](https://developers.cloudflare.com/dns/zone-setups/full-setup/setup/).
+
+## Turnstile release sequence
+
+The checkout widget is activated by a public site key. The QA server injects
+Cloudflare's public dummy site key and checks Siteverify before reserving any
+new order ID. It retains the existing fingerprint-based retry and reads back
+from the isolated spreadsheet. Do not put a real Turnstile secret in the
+storefront, repository, or build output.
+
+Before production activation, create a managed Free widget restricted to the
+official checkout hostname and configure its secret in Apps Script properties.
+Stage the same guard in a new Apps Script version and test on an isolated
+spreadsheet first. Require server validation before any new write and check
+the hostname and checkout action. An existing request ID may return the
+same order only if the canonical payload matches, without redeeming its
+token again. Keep the pricing and spreadsheet lock in force. Reserve a new
+order number only after security and price checks pass.
+
+Review the current production web app and storefront as a pair before
+publishing. Publish the matched versions in a coordinated window, keeping the
+previous storefront and Apps Script deployment version 3 available for rollback.
+Treat the Worker for woodela-qa as a review site with checkout disabled.
+Retain Dynadot mail, including default._domainkey CNAME to
+clients._domainkey.webhost.dynadot.com., and recheck mail after DNS changes.

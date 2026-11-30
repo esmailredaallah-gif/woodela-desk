@@ -43,6 +43,8 @@ jobs:
           create_credentials_file: false
       - name: Verify checkout in the QA spreadsheet
         env:
+          # Cloudflare's documented public dummy key.
+          WOODELA_QA_TURNSTILE_TEST_SECRET: '1x0000000000000000000000000000000AA'
           WOODELA_QA_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
         run: |
           python .github/qa/server.py >"$RUNNER_TEMP/woodela-qa.log" 2>&1 &

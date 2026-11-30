@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
@@ -66,12 +66,29 @@ def quote_order(fields):
         raise ValueError('إجمالي السلة لا يطابق التسعير على الخادم')
     return json.dumps(quantities, sort_keys=True), subtotal, shipping, total
 
+def verify_turnstile(token):
+    if not token or len(token) > 2048:
+        raise ValueError('Missing or invalid Turnstile token')
+    request = Request(
+        'https://challenges.cloudflare.com/turnstile/v0/siteverify',
+        data=urlencode({'secret': os.environ['WOODELA_QA_TURNSTILE_TEST_SECRET'],
+                        'response': token}).encode(),
+    )
+    with urlopen(request, timeout=8) as response:
+        result = json.load(response)
+    if result.get('success') is not True:
+        raise ValueError('Turnstile verification failed')
+
+
 def submit(fields):
+    if fields.get('website', '').strip():
+        raise ValueError('Invalid order')
     rid = fields['request_id']
     if not RID.fullmatch(rid):
         raise ValueError('Invalid request ID')
     quoted = quote_order(fields)
-    fingerprint = hashlib.sha256(json.dumps(quoted).encode()).hexdigest()
+    buyer = [fields.get(key, '') for key in ('customer_name', 'mobile', 'governorate', 'city', 'address', 'notes')]
+    fingerprint = hashlib.sha256(json.dumps([quoted, buyer]).encode()).hexdigest()
     with LOCK, sqlite3.connect(Path(os.environ['RUNNER_TEMP']) / 'woodela-orders.sqlite3') as db:
         db.execute('CREATE TABLE IF NOT EXISTS orders (seq INTEGER PRIMARY KEY, rid TEXT UNIQUE, fingerprint TEXT, number TEXT, total INTEGER, confirmed INTEGER DEFAULT 0)')
         existing = db.execute('SELECT seq, fingerprint, number, confirmed FROM orders WHERE rid=?', (rid,)).fetchone()
@@ -82,6 +99,7 @@ def submit(fields):
             if confirmed:
                 return
         else:
+            verify_turnstile(fields.get('turnstile_token', ''))
             seq = db.execute('SELECT COALESCE(MAX(seq),0)+1 FROM orders').fetchone()[0]
             day = datetime.now(ZoneInfo('Africa/Cairo')).strftime('%y%m%d')
             order_number = f'WD-{day}-{1000 + seq}'
@@ -126,6 +144,7 @@ class Handler(SimpleHTTPRequestHandler):
                 page = re.sub(r'const GOOGLE_SHEETS_WEBAPP_URL="[^"]+";', 'const GOOGLE_SHEETS_WEBAPP_URL="/qa-orders";', HOME)
                 page = re.sub(r'const LIVE_CHECKOUT_ENABLED=[^;]+;', 'const LIVE_CHECKOUT_ENABLED=true;', page)
                 page = re.sub(r'const configured=.*?;\n', 'const configured=true;\n', page)
+                page = page.replace('const TURNSTILE_SITE_KEY="";', 'const TURNSTILE_SITE_KEY="1x00000000000000000000AA";')
                 return self.reply(200, page, 'text/html')
             if url.path.startswith(('/assets/', '/products/')) and all(not part.startswith('.') for part in url.path.split('/') if part):
                 return super().do_GET()
