@@ -4,6 +4,13 @@ on:
   push:
     branches: [develop]
     paths:
+      - index.html
+      - wooden-*.html
+      - products/**
+      - assets/**
+      - robots.txt
+      - sitemap.xml
+      - woodela-og.jpg
       - cloudflare/**
       - scripts/build_cloudflare.py
       - scripts/apps-script/**
@@ -11,6 +18,9 @@ on:
       - .github/workflows/cloudflare-preview.yml
 permissions:
   contents: read
+concurrency:
+  group: woodela-cloudflare-preview-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   verify-preview:
     if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/develop'
@@ -39,26 +49,34 @@ jobs:
             if curl -fsS http://127.0.0.1:4185/ -o /dev/null; then break; fi
             sleep 1
           done
-          python - <<'PY' || { cat "$RUNNER_TEMP/wrangler.log"; exit 1; }
+          cat >"$RUNNER_TEMP/check-woodela-preview.py" <<'PY'
+          import re
+          import sys
           from pathlib import Path
           from urllib.parse import urlsplit
           from urllib.error import HTTPError
           from urllib.request import HTTPRedirectHandler, build_opener, urlopen
           from xml.etree import ElementTree
 
-          host = 'http://127.0.0.1:4185'
+          host = sys.argv[1]
           paths = ['/', '/wooden-trays.html', '/wooden-snack-boxes.html']
           paths += ['/products/' + p.name for p in Path('products').glob('*.html')]
           assert len(paths) == 14
           sitemap = ElementTree.parse('dist/cloudflare/sitemap.xml')
           entries = sitemap.findall('{*}url/{*}loc')
-          assert {entry.text for entry in entries} == {'https://woodela.com' + path for path in paths}
+          expected_urls = {'https://woodela.com' + path for path in paths}
+          assert len(entries) == len(paths) and {entry.text for entry in entries} == expected_urls
+          with urlopen(host + '/sitemap.xml', timeout=10) as response:
+              assert response.read() == Path('dist/cloudflare/sitemap.xml').read_bytes()
+          with urlopen(host + '/robots.txt', timeout=10) as response:
+              assert response.read() == b'User-agent: *\nDisallow: /\n'
           for path in paths:
               with urlopen(host + path, timeout=5) as response:
                   assert response.status == 200 and response.url == host + path, path
                   assert 'noindex' in response.headers['X-Robots-Tag'], path
                   page = response.read().decode()
-                  assert f'https://woodela.com{path}' in page, path
+                  canonical = re.findall(r'<link\b[^>]*\brel="canonical"[^>]*>', page)
+                  assert len(canonical) == 1 and f'href="https://woodela.com{path}"' in canonical[0], path
                   if path == '/':
                       assert 'const GOOGLE_SHEETS_WEBAPP_URL="";' in page
 
@@ -76,6 +94,7 @@ jobs:
                   assert error.code == 301, (alias, error.code)
                   target = urlsplit(error.headers['Location'])
                   assert target.path == destination and target.query == 'utm_source=qa', alias
+                  assert target.netloc == urlsplit(host).netloc, alias
               else:
                   raise AssertionError(f'Expected a redirect: {alias}')
           for path in ['/woodela-qa.html', '/index-9.html', '/docs/release-review.md', '/products/unknown']:
@@ -87,6 +106,7 @@ jobs:
                   raise AssertionError(f'Unexpected published file: {path}')
           print('Verified all 14 exact public routes, noindex and preview exclusion.')
           PY
+          python "$RUNNER_TEMP/check-woodela-preview.py" http://127.0.0.1:4185 || { cat "$RUNNER_TEMP/wrangler.log"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: woodela-cloudflare-preview
@@ -94,3 +114,16 @@ jobs:
             dist/cloudflare
             cloudflare
           retention-days: 2
+      - name: Deploy and verify the existing QA Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "QA deployment skipped. Configure the Worker-scoped token and account ID."
+            exit 0
+          fi
+          npx --yes --package=wrangler@4.169.1 wrangler deploy --config cloudflare/wrangler.toml
+          unset CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+          python "$RUNNER_TEMP/check-woodela-preview.py" https://woodela-qa.fluff-peanut.workers.dev
