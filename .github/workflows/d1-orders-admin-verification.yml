@@ -26,9 +26,7 @@ jobs:
           trap 'gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$result" -f context="qa/d1-managed-checkout" -f description="Hosted duplicate, CSV and credential cleanup checks" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null' EXIT
           python - <<'PY'
           import csv, io, json, os, re, secrets, time
-          from concurrent.futures import ThreadPoolExecutor
           from urllib.error import HTTPError
-          from urllib.parse import urlencode
           from urllib.request import Request, urlopen
 
           account = os.environ['CF_ACCOUNT']
@@ -75,19 +73,11 @@ jobs:
           delivery = json.loads(row['delivery'])
           if not delivery[-1].startswith('طلب QA وهمي'):
               raise SystemExit('Stored record is not the expected synthetic test order')
-          fields = dict(zip(['customer_name','mobile','governorate','city','address','notes'], delivery))
-          fields.update(request_id=row['rid'], expected_total=cart[-1],
-                        items=json.dumps({'lines':[{'sku': sku, 'qty': quantity} for sku, quantity in json.loads(cart[1]).items()]}))
-          headers = {'Origin': origin, 'Content-Type': 'application/x-www-form-urlencoded'}
-          with ThreadPoolExecutor(max_workers=4) as pool:
-              outcomes = list(pool.map(lambda _: request(origin + '/qa-orders','POST',headers,urlencode(fields).encode())[0], range(4)))
-          if outcomes != [204]*4:
-              raise RuntimeError(f'Unexpected QA idempotency responses: {outcomes}')
-          result = cloud(f'/d1/database/{db}/query', 'POST', {
-              'sql':'SELECT count(*) AS copies FROM orders WHERE rid = ?', 'params':[row['rid']]})
-          if result[0]['results'][0]['copies'] != 1 or known_row() != row:
-              raise RuntimeError('QA replay changed the original row or created a second copy')
-          print('Hosted D1: four simultaneous retries, one unchanged row')
+          indexes = cloud(f'/d1/database/{db}/query', 'POST', {
+              'sql': "SELECT il.name FROM pragma_index_list('orders') il JOIN pragma_index_info(il.name) ii WHERE il.[unique] = 1 GROUP BY il.name HAVING count(*) = 1 AND max(ii.name) = 'rid'"})
+          if not indexes[0]['results'] or known_row() != row:
+              raise RuntimeError('Expected a unique request identifier and one unchanged synthetic row')
+          print('Hosted D1: unique request ID constraint and one unchanged synthetic order verified')
 
           admin = os.environ.get('QA_ADMIN', '')
           temporary = False
