@@ -4,6 +4,7 @@ on:
     branches: [qa/d1-orders]
 permissions:
   contents: read
+  statuses: write
 jobs:
   d1:
     if: github.repository == 'esmailredaallah-gif/woodela-desk'
@@ -46,3 +47,54 @@ jobs:
           curl -fsS --retry 25 --retry-all-errors --retry-delay 1 http://127.0.0.1:4181/ -o /dev/null
           env -u QA_TEST_ADMIN node .github/qa/checkout.cjs
           node scripts/test_d1_checkout.mjs
+
+      - name: Report local D1 result
+        if: always()
+        env:
+          STATE: ${{ job.status }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state="$STATE" -f context="qa/d1-local" \
+            -f description="Checkout, concurrency and protected export" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+
+  cloudflare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/qa/d1-orders'
+    steps:
+      - name: Check existing Cloudflare D1 access
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
+          CF_ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          state=error
+          outcome='D1 authorization check did not finish'
+          report() {
+            gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+              -f state="$state" -f context="qa/d1-cloudflare" -f description="$outcome" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+          }
+          trap report EXIT
+          if [ -z "$CF_TOKEN" ] || [ -z "$CF_ACCOUNT" ]; then
+            outcome='Existing QA token or account ID is unavailable on this branch'
+            exit 1
+          fi
+          if [[ ! "$CF_ACCOUNT" =~ ^[a-fA-F0-9]{32}$ ]]; then
+            outcome='Existing QA account ID has an unexpected format'
+            exit 1
+          fi
+          code="$(curl -sS --max-time 15 -o "$RUNNER_TEMP/d1-list.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $CF_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/d1/database?name=woodela-orders-d1-qa")"
+          if [ "$code" != 200 ] || ! jq -e '.success == true and (.result | type == "array")' "$RUNNER_TEMP/d1-list.json" >/dev/null; then
+            state=failure
+            outcome="Cloudflare rejected QA D1 list (HTTP $code)"
+            exit 1
+          fi
+          count="$(jq '[.result[] | select(.name == "woodela-orders-d1-qa")] | length' "$RUNNER_TEMP/d1-list.json")"
+          state=success
+          outcome="Existing QA token can list D1; exact QA databases found: $count"
