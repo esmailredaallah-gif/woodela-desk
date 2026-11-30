@@ -3,6 +3,7 @@ const { chromium } = require('playwright');
 
 (async () => {
   const origin = 'http://127.0.0.1:4181';
+  const worker = process.env.WOODELA_QA_BACKEND === 'worker';
   const browser = await chromium.launch();
   try {
     for (const [quantity, extra, total, shipping] of [[1, 0, 495, 60], [2, 1, 1000, 0]]) {
@@ -34,7 +35,7 @@ const { chromium } = require('playwright');
       const sent = page.waitForResponse(r => r.url().endsWith('/qa-orders') && r.request().method() === 'POST');
       await page.locator('#sendOrder').click();
       const original = await sent;
-      assert.equal(original.status(), 200);
+      assert.equal(original.status(), worker ? 204 : 200);
       const confirmation = page.locator('.confirm-whatsapp');
       await confirmation.waitFor({ timeout: 25000 });
       const number = await page.locator('.order-code').innerText();
@@ -50,14 +51,14 @@ const { chromium } = require('playwright');
         data: payload,
         headers: { origin, 'content-type': 'application/x-www-form-urlencoded' },
       });
-      assert.equal(reply.status(), 200);
+      assert.equal(reply.status(), worker ? 204 : 200);
       const wrong = new URLSearchParams(payload);
       wrong.set('expected_total', '1');
       const rejected = await context.request.post(origin + '/qa-orders', {
         data: wrong.toString(),
         headers: { origin, 'content-type': 'application/x-www-form-urlencoded' },
       });
-      assert.equal(rejected.status(), 400);
+      assert.equal(rejected.status(), worker ? 422 : 400);
       const missing = new URLSearchParams(payload);
       missing.set('request_id', 'qa-missing-' + extra);
       missing.delete('turnstile_token');
@@ -65,7 +66,7 @@ const { chromium } = require('playwright');
         data: missing.toString(),
         headers: { origin, 'content-type': 'application/x-www-form-urlencoded' },
       });
-      assert.equal(forged.status(), 400);
+      assert.equal(forged.status(), worker ? 422 : 400);
       assert(failedStatus);
       console.log(`Sheet write and readback verified: ${number}; shipping ${shipping} EGP; total ${total} EGP`);
       await context.close();

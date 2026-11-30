@@ -1,0 +1,19 @@
+name = "woodela-orders-integration-qa"
+main = "orders-qa.mjs"
+compatibility_date = "2026-11-25"
+workers_dev = false
+preview_urls = false
+
+[assets]
+directory = "../dist/cloudflare"
+binding = "ASSETS"
+html_handling = "none"
+run_worker_first = ["/", "/index.html", "/qa-orders"]
+
+[[durable_objects.bindings]]
+name = "QA_ORDERS"
+class_name = "QaOrders"
+
+[[migrations]]
+tag = "qa-v1"
+new_sqlite_classes = ["QaOrders"]
