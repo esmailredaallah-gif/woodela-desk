@@ -44,6 +44,8 @@ jobs:
                   with urlopen(Request(url, data=body, headers=headers or {}, method=method), timeout=12) as r:
                       return r.status, r.read()
               except HTTPError as e:
+                  if url.startswith(origin + '/qa-admin/'):
+                      print(f'QA CSV HTTP {e.code}; cache={e.headers.get("Cache-Control", "absent")}; mitigated={e.headers.get("cf-mitigated", "absent")}')
                   return e.code, b''
 
           def cloud(path, method='GET', data=None):
@@ -80,6 +82,8 @@ jobs:
           print('Hosted D1: unique request ID constraint and one unchanged synthetic order verified')
 
           admin = os.environ.get('QA_ADMIN', '')
+          if admin and not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', admin):
+              raise SystemExit('GitHub QA admin secret has an invalid format: expected 32–128 ASCII letters, numbers, hyphens or underscores')
           temporary = False
           if not admin:
               names = {item['name'] for item in cloud(endpoint)}
@@ -93,7 +97,7 @@ jobs:
               path = origin + '/qa-admin/orders.csv'
               if request(path)[0] != 403:
                   raise RuntimeError('Anonymous CSV did not return 403')
-              for delay in (0, 3, 6):
+              for delay in (0,):
                   if delay: time.sleep(delay)
                   status, contents = request(path, headers={'Authorization':'Bearer ' + admin})
                   if status == 200: break
