@@ -2,6 +2,7 @@ name: D1 checkout QA
 on:
   push:
     branches: [qa/d1-orders]
+    paths: [.github/workflows/d1-orders-qa.yml, cloudflare/**, scripts/**, index.html]
 permissions:
   contents: read
   statuses: write
