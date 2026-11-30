@@ -1,0 +1,48 @@
+name: D1 checkout QA
+on:
+  push:
+    branches: [qa/d1-orders]
+permissions:
+  contents: read
+jobs:
+  d1:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build storefront and test the existing checkout behavior
+        run: |
+          node scripts/test_orders_qa.mjs
+          python3 -m pip install Pillow==13.0.0
+          python3 scripts/build_cloudflare.py
+          npm install --prefix .github/qa --no-audit --no-fund --no-save playwright@1.56.1
+          .github/qa/node_modules/.bin/playwright install --with-deps chromium
+          npm install --prefix "$RUNNER_TEMP/qa-tools" --no-audit --no-fund --no-save wrangler@4.169.1
+      - name: Verify checkout and protected export on local D1
+        env:
+          WOODELA_QA_BACKEND: worker
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -eu
+          umask 077
+          export QA_TEST_ADMIN="$(openssl rand -hex 32)"
+          state="$RUNNER_TEMP/d1-state"
+          config=cloudflare/wrangler.orders-d1-local.toml
+          wrangler="$RUNNER_TEMP/qa-tools/node_modules/.bin/wrangler"
+          "$wrangler" d1 migrations apply woodela-orders-d1-qa --local --config "$config" --persist-to "$state"
+          {
+            printf 'QA_ORDERS_ADMIN_TOKEN=%s\n' "$QA_TEST_ADMIN"
+            printf '%s\n' 'QA_ORIGIN=http://127.0.0.1:4181' 'QA_TURNSTILE_SITE_KEY=1x00000000000000000000AA' 'QA_TURNSTILE_SECRET=1x0000000000000000000000000000000AA'
+          } > "$RUNNER_TEMP/d1-qa.vars"
+          trap 'if [ -n "${server:-}" ]; then kill "$server" 2>/dev/null || true; fi; rm -f "$RUNNER_TEMP/d1-qa.vars"' EXIT
+          "$wrangler" dev --config "$config" --ip 127.0.0.1 --port 4181 --env-file "$RUNNER_TEMP/d1-qa.vars" --persist-to "$state" &
+          server=$!
+          curl -fsS --retry 25 --retry-all-errors --retry-delay 1 http://127.0.0.1:4181/ -o /dev/null
+          env -u QA_TEST_ADMIN node .github/qa/checkout.cjs
+          node scripts/test_d1_checkout.mjs
