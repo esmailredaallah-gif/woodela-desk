@@ -41,13 +41,18 @@ jobs:
           done
           python - <<'PY' || { cat "$RUNNER_TEMP/wrangler.log"; exit 1; }
           from pathlib import Path
+          from urllib.parse import urlsplit
           from urllib.error import HTTPError
-          from urllib.request import urlopen
+          from urllib.request import HTTPRedirectHandler, build_opener, urlopen
+          from xml.etree import ElementTree
 
           host = 'http://127.0.0.1:4185'
           paths = ['/', '/wooden-trays.html', '/wooden-snack-boxes.html']
           paths += ['/products/' + p.name for p in Path('products').glob('*.html')]
           assert len(paths) == 14
+          sitemap = ElementTree.parse('dist/cloudflare/sitemap.xml')
+          entries = sitemap.findall('{*}url/{*}loc')
+          assert {entry.text for entry in entries} == {'https://woodela.com' + path for path in paths}
           for path in paths:
               with urlopen(host + path, timeout=5) as response:
                   assert response.status == 200 and response.url == host + path, path
@@ -56,7 +61,24 @@ jobs:
                   assert f'https://woodela.com{path}' in page, path
                   if path == '/':
                       assert 'const GOOGLE_SHEETS_WEBAPP_URL="";' in page
-          for path in ['/woodela-qa.html', '/index-9.html', '/docs/release-review.md']:
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = build_opener(NoRedirect())
+          aliases = {alias: path for path in paths[1:] for alias in (path[:-5], path[:-5] + '/')}
+          aliases.update({'/index.html': '/', '/index': '/'})
+          for alias, destination in aliases.items():
+              try:
+                  opener.open(host + alias + '?utm_source=qa', timeout=5)
+              except HTTPError as error:
+                  assert error.code == 301, (alias, error.code)
+                  target = urlsplit(error.headers['Location'])
+                  assert target.path == destination and target.query == 'utm_source=qa', alias
+              else:
+                  raise AssertionError(f'Expected a redirect: {alias}')
+          for path in ['/woodela-qa.html', '/index-9.html', '/docs/release-review.md', '/products/unknown']:
               try:
                   urlopen(host + path, timeout=5)
               except HTTPError as error:

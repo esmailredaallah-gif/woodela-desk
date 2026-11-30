@@ -8,10 +8,29 @@ GitHub remains the source for branch development and CI. The preview package con
 
 ## Cutover and rollback
 
+The claimed preview served extensionless paths after redirecting the original
+`.html` URLs. Deploy the checked-in Wrangler configuration to the claimed
+Worker and verify it externally before using it as a cutover candidate.
+`html_handling = "none"` keeps the original public URLs. The Worker redirects
+known extensionless links to their existing `.html` pages with a 301 and
+preserves query parameters. Unknown product paths return 404. The root page
+remains canonical at `/`. The preview workflow verifies the full URL set,
+redirects and sitemap.
+
 - Review the exact approved build on a workers.dev hostname. Keep preview noindex and the QA link away from search indexes. Production packaging must use live robots directives and an independently approved production checkout configuration.
 - Export the registrar DNS zone, TTLs, DNSSEC/DS state and the Dynadot email configuration. Public read-only checks show Dynadot nameservers, MX `0 webhost.dynadot.com.`, Dynadot SPF, a DMARC record, and a GitHub Pages www CNAME. Verify DKIM selectors and any forwarding, domain verification or mail subdomains in the current provider. Preserve all mail and other non-web records. Leave mail records DNS-only.
 - After approval, stage Cloudflare DNS with an exact copy of mail/non-web records and arrange an approved nameserver change for a Workers Custom Domain at woodela.com. Keep www on the intended canonical redirect. Verify HTTPS, all existing /products/*.html URLs, sitemap, robots, Search Console TXT and actual inbound/outbound email delivery. No DNS or mail changes are included in this branch.
 - Record the previous release, Worker version, DNS records, expiry/TTL and checkout deployment. For a regression, roll back the Worker to the previous compatible version, verify both storefront and mail again, and preserve order rows. Use DNS rollback only as an owner-approved migration recovery. No routine deployment should redeploy or rewrite the production sheet.
+
+Use two checkpoints for the initial migration. First move only DNS authority
+after approval, retaining the existing web origin and validating mail. After
+that stabilizes, replace only the web records with the approved Custom Domain.
+If the first Worker release fails, detach its Custom Domain and restore the
+recorded web records in the active zone. If the DNS migration itself fails,
+restore the registrar's previous nameservers and the matching DS state, while
+keeping both zones available during propagation. For a later release rollback,
+select the previous tested Worker version. Keep real checkout writes disabled
+on every review hostname.
 
 ## Orders, privacy and anti-automation
 
