@@ -11,6 +11,8 @@ on:
     paths:
       - .github/workflows/sheets-qa.yml
       - .github/qa/**
+      - index.html
+      - assets/catalog.js
 permissions: {}
 jobs:
   checkout-qa:
