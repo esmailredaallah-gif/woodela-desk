@@ -55,10 +55,12 @@ jobs:
           from pathlib import Path
           from urllib.parse import urlsplit
           from urllib.error import HTTPError
-          from urllib.request import HTTPRedirectHandler, build_opener, urlopen
+          from urllib.request import HTTPRedirectHandler, build_opener
           from xml.etree import ElementTree
 
           host = sys.argv[1]
+          client = build_opener()
+          client.addheaders = [('User-Agent', 'WOODELA-Deployment-Check/1.0')]
           paths = ['/', '/wooden-trays.html', '/wooden-snack-boxes.html']
           paths += ['/products/' + p.name for p in Path('products').glob('*.html')]
           assert len(paths) == 14
@@ -66,12 +68,12 @@ jobs:
           entries = sitemap.findall('{*}url/{*}loc')
           expected_urls = {'https://woodela.com' + path for path in paths}
           assert len(entries) == len(paths) and {entry.text for entry in entries} == expected_urls
-          with urlopen(host + '/sitemap.xml', timeout=10) as response:
+          with client.open(host + '/sitemap.xml', timeout=10) as response:
               assert response.read() == Path('dist/cloudflare/sitemap.xml').read_bytes()
-          with urlopen(host + '/robots.txt', timeout=10) as response:
+          with client.open(host + '/robots.txt', timeout=10) as response:
               assert response.read() == b'User-agent: *\nDisallow: /\n'
           for path in paths:
-              with urlopen(host + path, timeout=5) as response:
+              with client.open(host + path, timeout=5) as response:
                   assert response.status == 200 and response.url == host + path, path
                   assert 'noindex' in response.headers['X-Robots-Tag'], path
                   page = response.read().decode()
@@ -85,6 +87,7 @@ jobs:
                   return None
 
           opener = build_opener(NoRedirect())
+          opener.addheaders = client.addheaders
           aliases = {alias: path for path in paths[1:] for alias in (path[:-5], path[:-5] + '/')}
           aliases.update({'/index.html': '/', '/index': '/'})
           for alias, destination in aliases.items():
@@ -99,7 +102,7 @@ jobs:
                   raise AssertionError(f'Expected a redirect: {alias}')
           for path in ['/woodela-qa.html', '/index-9.html', '/docs/release-review.md', '/products/unknown']:
               try:
-                  urlopen(host + path, timeout=5)
+                  client.open(host + path, timeout=5)
               except HTTPError as error:
                   assert error.code == 404, path
               else:
