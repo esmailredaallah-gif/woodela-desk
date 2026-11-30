@@ -1,0 +1,17 @@
+name = "woodela-d1-qa-local"
+main = "orders-qa.mjs"
+compatibility_date = "2026-11-25"
+workers_dev = false
+preview_urls = false
+
+[assets]
+directory = "../dist/cloudflare"
+binding = "ASSETS"
+html_handling = "none"
+run_worker_first = ["/", "/index.html", "/qa-orders", "/qa-admin/*"]
+
+[[d1_databases]]
+binding = "QA_D1"
+database_name = "woodela-orders-d1-qa"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "d1-qa-migrations"
