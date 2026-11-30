@@ -1,0 +1,57 @@
+name: Verify concurrent duplicates on hosted D1 QA
+on:
+  push:
+    branches: [qa/d1-orders]
+    paths: [.github/workflows/d1-orders-concurrency.yml]
+permissions:
+  statuses: write
+jobs:
+  verify:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/qa/d1-orders'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify the unique constraint against concurrent writes of the synthetic order
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
+          CF_ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          result=failure
+          trap 'gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$result" -f context="qa/d1-hosted-concurrency" -f description="Hosted D1 unique constraint under concurrent writes" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null' EXIT
+          python - <<'PY'
+          import json, os, re
+          from concurrent.futures import ThreadPoolExecutor
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+          account, token = os.environ['CF_ACCOUNT'], os.environ['CF_TOKEN']
+          if not re.fullmatch(r'[0-9a-fA-F]{32}', account) or not token:
+              raise SystemExit('Existing QA credentials unavailable')
+          url = f'https://api.cloudflare.com/client/v4/accounts/{account}/d1/database/1e420226-9e52-4de5-ad14-f625731a3c7f/query'
+          def query(sql, params=()):
+              req = Request(url, method='POST', data=json.dumps({'sql':sql,'params':params}).encode(),
+                            headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
+              try:
+                  with urlopen(req, timeout=12) as response:
+                      return json.load(response)
+              except HTTPError as exc:
+                  return json.load(exc)
+          def rows(sql, params=()):
+              result = query(sql, params)
+              assert result.get('success') is True, 'QA read failed'
+              return result['result'][0]['results']
+          records = rows("SELECT rid,cart,delivery,order_day FROM orders WHERE 'WD-' || order_day || '-' || (1000 + seq) = ?", ['WD-261130-1001'])
+          assert len(records) == 1 and json.loads(records[0]['delivery'])[-1].startswith('طلب QA وهمي')
+          check = rows("SELECT il.name FROM pragma_index_list('orders') il JOIN pragma_index_info(il.name) ii WHERE il.[unique] = 1 AND il.partial = 0 GROUP BY il.name HAVING count(*) = 1 AND max(ii.name) = 'rid'")
+          assert check, 'Expected the hosted unique constraint'
+          row = records[0]
+          fields = [row[key] for key in ('rid','cart','delivery','order_day')]
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              results = list(pool.map(lambda _: query('INSERT INTO orders (rid,cart,delivery,order_day) VALUES (?,?,?,?)', fields), range(4)))
+          assert all(response.get('success') is False and 'UNIQUE constraint failed: orders.rid' in json.dumps(response)
+                     for response in results), 'Expected four rejections by the hosted unique constraint'
+          assert rows('SELECT rid,cart,delivery,order_day FROM orders WHERE rid = ?', [row['rid']]) == records
+          print('Hosted D1 rejected all four concurrent duplicate INSERTs and retained one unchanged synthetic row.')
+          PY
+          result=success
