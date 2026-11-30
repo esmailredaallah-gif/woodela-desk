@@ -1,0 +1,32 @@
+name: Read back hosted D1 QA
+on:
+  push:
+    branches: [qa/d1-orders]
+    paths: [.github/workflows/d1-orders-readback.yml]
+permissions:
+  statuses: write
+jobs:
+  readback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    if: github.repository == 'esmailredaallah-gif/woodela-desk'
+    steps:
+      - name: Inspect hosted QA without credentials or data writes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          base=https://woodela-qa.fluff-peanut.workers.dev
+          home="$(curl -sS --max-time 15 -o "$RUNNER_TEMP/home" -w '%{http_code}' "$base/")"
+          csv="$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$base/qa-admin/orders.csv")"
+          status="$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$base/qa-orders?action=status&request_id=qa-readback-00000001&callback=woodelaStatus_abcdefghij")"
+          checkout=off
+          if grep -Fq 'const GOOGLE_SHEETS_WEBAPP_URL="/qa-orders";' "$RUNNER_TEMP/home"; then checkout=on; fi
+          echo "Home $home; CSV $csv; status $status; checkout $checkout"
+          state=failure
+          if [ "$home" = 200 ] && [ "$csv" = 403 ] && [ "$status" = 200 ] && [ "$checkout" = on ]; then state=success; fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state="$state" -f context="qa/d1-readback" \
+            -f description="Home $home; CSV $csv; status $status; checkout $checkout" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+          test "$state" = success
