@@ -1,0 +1,105 @@
+name: Verify isolated WOODELA production orders and CSV
+on:
+  push:
+    branches: [release/woodela-production]
+    paths: [.github/workflows/woodela-production-verification.yml]
+permissions:
+  contents: read
+  statuses: write
+concurrency:
+  group: woodela-production-publish
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/release/woodela-production'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Match synthetic orders and shipping with restricted production CSV
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -eu
+          umask 077
+          result=failure
+          stage='Checking separate production database and the Worker credentials'
+          installed=false
+          cleanup() {
+            exit_code=$?
+            if [ "$installed" = true ]; then
+              if ! "$wrangler" secret delete PRODUCTION_ORDERS_ADMIN_TOKEN --config "$config"; then
+                stage='Temporary verification secret could not be removed'
+                result=failure
+                exit_code=1
+              fi
+            fi
+            rm -f "$RUNNER_TEMP/production-proof.csv" "$RUNNER_TEMP/production-proof.json"
+            gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+              -f state="$result" -f context='release/production-orders-verified' -f description="$stage" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+            exit "$exit_code"
+          }
+          trap cleanup EXIT
+          test -n "$CLOUDFLARE_API_TOKEN"
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[a-fA-F0-9]{32}$ ]]
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          cf() { curl -fsS --max-time 20 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$@"; }
+          db="$(cf "$api/d1/database?name=woodela-orders-production" | jq -er '[.result[] | select(.name == "woodela-orders-production")] | select(length==1) | .[0].uuid')"
+          [[ "$db" =~ ^[a-fA-F0-9-]{36}$ ]]
+          test "$db" != '1e420226-9e52-4de5-ad14-f625731a3c7f'
+          cf "$api/workers/scripts/woodela-production/secrets" |
+            jq -e '.success and ([.result[].name] | contains(["PRODUCTION_TURNSTILE_SECRET"]) and (index("PRODUCTION_ORDERS_ADMIN_TOKEN") == null))' >/dev/null
+          read_query="$(jq -cn --arg sql "SELECT rid, cart, delivery, created_at, 'WD-' || order_day || '-' || (1000 + seq) AS number FROM orders WHERE seq IN (1,2) ORDER BY seq" '{sql:$sql}')"
+          cf -H 'Content-Type: application/json' -d "$read_query" "$api/d1/database/$db/query" > "$RUNNER_TEMP/production-proof.json"
+          config=cloudflare/wrangler.orders-production.proof.toml
+          sed "s/00000000-0000-0000-0000-000000000000/$db/" cloudflare/wrangler.orders-production.toml > "$config"
+          npm install --prefix "$RUNNER_TEMP/prod-tools" --no-audit --no-fund --no-save wrangler@4.169.1
+          wrangler="$RUNNER_TEMP/prod-tools/node_modules/.bin/wrangler"
+          "$wrangler" --version
+          stage='Verifying anonymous and authenticated production CSV access'
+          admin="$(openssl rand -hex 32)"
+          echo "::add-mask::$admin"
+          printf '%s' "$admin" | "$wrangler" secret put PRODUCTION_ORDERS_ADMIN_TOKEN --config "$config"
+          installed=true
+          endpoint=https://woodela-production.fluff-peanut.workers.dev/qa-admin/orders.csv
+          test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$endpoint")" = 403
+          for delay in 0 4 8; do
+            sleep "$delay"
+            code="$(printf 'header = "Authorization: Bearer %s"\n' "$admin" |
+              curl -sS --max-time 15 --config - -o "$RUNNER_TEMP/production-proof.csv" -w '%{http_code}' "$endpoint")"
+            echo "Authenticated CSV HTTP $code"
+            if [ "$code" = 200 ]; then break; fi
+            if [ "$code" != 403 ]; then break; fi
+          done
+          test "$code" = 200
+          stage='Matching all production CSV fields, order totals and shipping'
+          python3 - <<'PY'
+          import csv, json, os
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])
+          response=json.loads((root/'production-proof.json').read_text())
+          assert response['success']
+          records=response['result'][0]['results']
+          assert [row['number'] for row in records] == ['WD-261201-1001','WD-261201-1002']
+          with (root/'production-proof.csv').open(encoding='utf-8-sig',newline='') as f:
+              exported=list(csv.DictReader(f))
+          for record, subtotal, shipping, total in zip(records, [435,1050], [60,0], [495,1050]):
+              cart=json.loads(record['cart'])
+              delivery=json.loads(record['delivery'])
+              assert cart[2:] == [subtotal,shipping,total]
+              assert delivery[-1] == 'اختبار إطلاق WOODELA فقط، لا يُشحن'
+              expected=dict(zip(['customer_name','mobile','governorate','city','address','notes'],delivery))
+              expected.update(order_number=record['number'],request_id=record['rid'],created_at=record['created_at'],
+                              items=cart[1],subtotal=str(subtotal),shipping=str(shipping),total=str(total))
+              matching=[row for row in exported if row['request_id']==record['rid']]
+              assert matching == [expected]
+          print('Two synthetic production orders match every CSV column; shipping 60 EGP and 0 EGP.')
+          PY
+          stage='Production D1, shipping and authenticated CSV checks passed'
+          result=success
