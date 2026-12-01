@@ -1,0 +1,123 @@
+name: Prepare and publish isolated WOODELA production
+on:
+  push:
+    branches: [release/woodela-production]
+    paths: [.github/workflows/woodela-production.yml]
+permissions:
+  contents: read
+  statuses: write
+concurrency:
+  group: woodela-production-publish
+  cancel-in-progress: false
+jobs:
+  production:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/release/woodela-production'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify approved storefront and release package
+        run: |
+          node --check cloudflare/orders-production.mjs
+          node scripts/test_orders_qa.mjs
+          python3 -m pip install Pillow==13.0.0
+          python3 scripts/test_store.py
+          python3 scripts/build_cloudflare.py
+          node scripts/test_cloudflare.cjs
+          python3 - <<'PY'
+          from pathlib import Path
+          from urllib.parse import urlparse
+          from xml.etree import ElementTree
+          import re, tomllib
+          root = Path('dist/cloudflare')
+          config = tomllib.loads(Path('cloudflare/wrangler.orders-production.toml').read_text())
+          assert config['name'] == 'woodela-production' and not {'route', 'routes'}.intersection(config)
+          binding, = config['d1_databases']
+          assert binding['binding'] == 'PRODUCTION_ORDERS' and binding['database_name'] == 'woodela-orders-production'
+          for node in ElementTree.parse(root / 'sitemap.xml').findall('.//{*}loc'):
+              dest = urlparse(node.text)
+              assert dest.scheme == 'https' and dest.netloc == 'woodela.com'
+              asset = root / (dest.path.lstrip('/') or 'index.html')
+              canonical = re.findall(r'<link\b[^>]*\brel="canonical"[^>]*>', asset.read_text())
+              assert len(canonical) == 1 and f'href="{node.text}"' in canonical[0], asset
+          print('Production package: approved storefront checks passed; canonical URLs match sitemap; no DNS routes.')
+          PY
+      - name: Publish only the detached production Worker
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          SITE_KEY: ${{ vars.WOODELA_PRODUCTION_TURNSTILE_SITE_KEY }}
+          TURNSTILE_SECRET: ${{ secrets.WOODELA_PRODUCTION_TURNSTILE_SECRET }}
+          ORDER_ADMIN: ${{ secrets.WOODELA_PRODUCTION_ORDERS_ADMIN_TOKEN }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -eu
+          state=failure
+          stage='Checking production prerequisites'
+          report() {
+            gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+              -f state="$state" -f context="release/woodela-production" -f description="$stage" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+          }
+          trap report EXIT
+          missing=()
+          for key in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID SITE_KEY TURNSTILE_SECRET ORDER_ADMIN; do
+            if [ -z "${!key}" ]; then missing+=("$key"); fi
+          done
+          if [ "${#missing[@]}" != 0 ]; then
+            stage='Production credentials or Turnstile settings are missing'
+            printf 'Missing production values: %s\n' "${missing[@]}"
+            exit 1
+          fi
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[a-fA-F0-9]{32}$ ]]
+          [[ "$ORDER_ADMIN" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$SITE_KEY" =~ ^[a-zA-Z0-9_-]{15,64}$ ]]
+          test "$SITE_KEY" != '0x4AAAAAAGaMEBEtuGx7J6xk'
+          test "$TURNSTILE_SECRET" != '1x0000000000000000000000000000000AA'
+          umask 077
+          stage='Finding or creating the separate production D1 database'
+          name=woodela-orders-production
+          endpoint="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database"
+          curl -fsS --max-time 20 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "$endpoint?name=$name" -o "$RUNNER_TEMP/prod-d1.json"
+          count="$(jq -er --arg name "$name" 'select(.success) | [.result[] | select(.name == $name)] | length' "$RUNNER_TEMP/prod-d1.json")"
+          if [ "$count" = 0 ]; then
+            curl -fsS --max-time 30 -X POST -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+              -H 'Content-Type: application/json' --data '{"name":"woodela-orders-production"}' \
+              "$endpoint" -o "$RUNNER_TEMP/prod-d1.json"
+            database="$(jq -er --arg name "$name" 'select(.success) | .result | select(.name == $name) | .uuid' "$RUNNER_TEMP/prod-d1.json")"
+          else
+            test "$count" = 1
+            database="$(jq -er --arg name "$name" '.result[] | select(.name == $name) | .uuid' "$RUNNER_TEMP/prod-d1.json")"
+          fi
+          [[ "$database" =~ ^[a-fA-F0-9-]{36}$ ]]
+          test "$database" != '1e420226-9e52-4de5-ad14-f625731a3c7f'
+          config=cloudflare/wrangler.orders-production.ci.toml
+          sed "s/00000000-0000-0000-0000-000000000000/$database/" cloudflare/wrangler.orders-production.toml > "$config"
+          printf '\n[vars]\nPRODUCTION_TURNSTILE_SITE_KEY = "%s"\n' "$SITE_KEY" >> "$config"
+          stage='Migrating and publishing production without custom domain routes'
+          npm install --prefix "$RUNNER_TEMP/prod-tools" --no-audit --no-fund --no-save wrangler@4.169.1
+          wrangler="$RUNNER_TEMP/prod-tools/node_modules/.bin/wrangler"
+          "$wrangler" d1 migrations apply "$name" --remote --config "$config"
+          "$wrangler" deploy --config "$config"
+          stage='Applying production-only Worker secrets'
+          jq -cn '{PRODUCTION_TURNSTILE_SECRET:env.TURNSTILE_SECRET,PRODUCTION_ORDERS_ADMIN_TOKEN:env.ORDER_ADMIN}' |
+            "$wrangler" secret bulk --config "$config"
+          stage='Checking detached production storefront and CSV access'
+          origin=https://woodela-production.fluff-peanut.workers.dev
+          curl -fsS --max-time 20 -D "$RUNNER_TEMP/headers" "$origin/" -o "$RUNNER_TEMP/home"
+          grep -iq '^x-robots-tag:.*noindex' "$RUNNER_TEMP/headers"
+          grep -Fq 'const GOOGLE_SHEETS_WEBAPP_URL="/qa-orders";' "$RUNNER_TEMP/home"
+          test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$origin/qa-admin/orders.csv")" = 403
+          printf 'header = "Authorization: Bearer %s"\n' "$ORDER_ADMIN" |
+            curl -fsS --max-time 15 --config - "$origin/qa-admin/orders.csv" -o "$RUNNER_TEMP/admin.csv"
+          grep -q '"customer_name"' "$RUNNER_TEMP/admin.csv"
+          rm -f "$RUNNER_TEMP/admin.csv"
+          state=success
+          stage='Detached production published; checkout and CSV access smoke checks passed'
