@@ -35,6 +35,39 @@ jobs:
           stage='Cloudflare plan could not be confirmed as Free'
           jq -e '(.plan.name | ascii_downcase | startswith("free"))' <<< "$zone" >/dev/null
           id="$(jq -er .id <<< "$zone")"
+          dns="$api/zones/$id/dns_records"
+          stage='Checking exact apex rollback records and DNS permissions'
+          cf -G --data-urlencode name=woodela.com --data-urlencode type=A "$dns" > "$RUNNER_TEMP/apex.json"
+          if ! jq -e '.success == true and ([.result[].content] | sort) == ["185.199.108.153","185.199.109.153","185.199.110.153","185.199.111.153"]' "$RUNNER_TEMP/apex.json" >/dev/null; then
+            jq -r '.errors[]? | [.code,.message] | @tsv' "$RUNNER_TEMP/apex.json"
+            echo "$stage failed"
+            exit 1
+          fi
+          removed="$RUNNER_TEMP/removed.jsonl"
+          : > "$removed"
+          restore() {
+            exit_code=$?
+            if [ "$result" != success ]; then
+              while IFS= read -r record; do
+                if ! cf -X POST -H 'Content-Type: application/json' --data "$record" "$dns" | jq -e '.success' >/dev/null; then
+                  stage='Apex rollback requires manual intervention'
+                  echo "$stage"
+                fi
+              done < "$removed"
+            fi
+            gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$result" -f context="release/domain-attach" -f description="$stage" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+            exit "$exit_code"
+          }
+          trap restore EXIT
+          stage='Replacing only the four confirmed GitHub Pages apex A records'
+          while IFS= read -r record; do
+            record_id="$(jq -er .id <<< "$record")"
+            if ! cf -X DELETE "$dns/$record_id" | jq -e '.success' >/dev/null; then
+              echo 'Cloudflare declined apex A record removal'
+              exit 1
+            fi
+            jq -c '{type,name,content,ttl,proxied,comment,tags} | with_entries(select(.value != null))' <<< "$record" >> "$removed"
+          done < <(jq -c '.result[]' "$RUNNER_TEMP/apex.json")
           body="$(jq -cn --arg id "$id" '{zone_id:$id,hostname:"woodela.com",service:"woodela-production",environment:"production"}')"
           code="$(cf -X PUT -H 'Content-Type: application/json' --data "$body" -o "$RUNNER_TEMP/attach.json" -w '%{http_code}' "$api/accounts/$ACCOUNT/workers/domains")"
           if ! jq -e '.success == true' "$RUNNER_TEMP/attach.json" >/dev/null; then
