@@ -17,7 +17,10 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/qa-admin/orders' || url.pathname === '/qa-admin/orders.csv') {
       if (url.origin !== env.QA_ORIGIN || !env.QA_D1) return new Response(null, { status: 404, headers });
-      return adminOrders(request, env);
+      const response = await adminOrders(request, env);
+      const marked = new Response(response.body, response);
+      marked.headers.set('X-Woodela-QA-Handler', 'orders');
+      return marked;
     }
     if (url.pathname === endpoint) {
       if (!checkoutReady(env) || !env.QA_TURNSTILE_SECRET ||
