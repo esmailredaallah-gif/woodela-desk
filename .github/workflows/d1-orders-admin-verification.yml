@@ -14,16 +14,6 @@ jobs:
       group: woodela-hosted-d1-qa
       cancel-in-progress: false
     steps:
-      - name: Wait for the diagnostic QA version
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for attempt in $(seq 1 24); do
-            state="$(gh api "repos/$GITHUB_REPOSITORY/commits/855acbbcfa1f27fd6275c478082bef5db87ae178/status" --jq '.statuses[] | select(.context == "qa/d1-hosted") | .state')"
-            if [ -n "$state" ]; then break; fi
-            sleep 6
-          done
-          test -n "$state"
       - name: Verify only the known synthetic order
         env:
           CF_TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
@@ -35,7 +25,7 @@ jobs:
           result=failure
           trap 'gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$result" -f context="qa/d1-managed-checkout" -f description="Hosted duplicate, CSV and credential cleanup checks" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null' EXIT
           python - <<'PY'
-          import csv, io, json, os, re, secrets, time
+          import csv, io, json, os, re, secrets, subprocess, tempfile, time
           from urllib.error import HTTPError
           from urllib.request import Request, urlopen
 
@@ -50,6 +40,17 @@ jobs:
           endpoint = '/workers/scripts/woodela-qa/secrets'
 
           def request(url, method='GET', headers=None, body=None):
+              if url.startswith(origin + '/'):
+                  with tempfile.TemporaryFile() as response:
+                      options = ''.join('header = ' + json.dumps(key + ': ' + value) + '\n'
+                                        for key, value in (headers or {}).items())
+                      command = ['curl', '--silent', '--show-error', '--max-time', '15',
+                                 '--config', '-', '--output', '/dev/fd/' + str(response.fileno()),
+                                 '--write-out', '%{http_code}', url]
+                      status = subprocess.run(command, input=options, text=True, capture_output=True,
+                                              pass_fds=(response.fileno(),), check=True).stdout
+                      response.seek(0)
+                      return int(status), response.read()
               try:
                   with urlopen(Request(url, data=body, headers=headers or {}, method=method), timeout=12) as r:
                       return r.status, r.read()
