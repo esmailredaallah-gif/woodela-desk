@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>إدارة WOODELA</title>
+<link rel="stylesheet" href="/admin/style.css">
+<body>
+<header><div class="brand"><strong lang="en">WOODELA</strong><span>إدارة المتجر</span></div><div class="header-actions"><span class="badge">بيئة المعاينة</span><button id="logout" hidden>خروج</button></div></header>
+<div id="message" role="status" aria-live="polite" hidden></div>
+<main id="login">
+  <form class="panel login" id="signin"><p class="eyebrow">دخول الإدارة</p><h1>مرحبًا بك في WOODELA</h1><p>أدخل مفتاح المعاينة لفتح لوحة إدارة المتجر.</p><label>مفتاح الدخول<input dir="ltr" name="key" type="password" minlength="64" maxlength="64" required autocomplete="current-password"></label><button class="primary">تسجيل الدخول</button></form>
+</main>
+<div class="layout" id="dashboard" hidden>
+<aside><nav aria-label="أقسام لوحة الإدارة">
+<button data-page="report" aria-current="page">نظرة عامة</button>
+<button data-page="catalog">المنتجات والمخزون</button>
+<button data-page="orders">الطلبات والشحن</button>
+<button data-page="settings">إعدادات المتجر</button>
+<button data-page="audit">السجل والنسخ الاحتياطية</button>
+</nav><p>معاينة خاصة ببيانات اختبار مستقلة.</p></aside>
+<main id="view" tabindex="-1"></main>
+</div>
+<dialog id="editor"><form id="edit-form"><div id="fields"></div><div class="actions"><button class="primary">حفظ</button><button type="button" id="close">إلغاء</button></div></form></dialog>
+<script type="module" src="/admin/app.js"></script>
+</body></html>

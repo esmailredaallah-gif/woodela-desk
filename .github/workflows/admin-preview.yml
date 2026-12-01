@@ -1,0 +1,79 @@
+name: WOODELA Admin Preview
+on:
+  push:
+    branches: [feature/admin-preview]
+permissions:
+  contents: read
+  statuses: write
+concurrency:
+  group: woodela-admin-preview
+  cancel-in-progress: false
+jobs:
+  preview:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/feature/admin-preview'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the separate admin preview
+        run: |
+          python -m pip install Pillow==13.0.0
+          python scripts/build_cloudflare.py
+          node scripts/build_admin_preview.mjs
+          npm install --prefix "$RUNNER_TEMP/tools" --no-audit --no-fund wrangler@4.169.1
+      - name: Deploy the dedicated preview Worker and D1
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          state=failure
+          stage='Checking QA credentials'
+          report() {
+            gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+              -f state="$state" -f context="qa/woodela-admin" -f description="$stage" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+          }
+          trap report EXIT
+          test -n "$CLOUDFLARE_API_TOKEN"
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[a-fA-F0-9]{32}$ ]]
+          stage='Provisioning the dedicated admin preview D1'
+          name=woodela-admin-preview
+          endpoint="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database"
+          database="$(curl -fsS --max-time 20 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$endpoint?name=$name" |
+            jq -r --arg name "$name" 'select(.success) | .result[] | select(.name==$name) | .uuid')"
+          if [ -z "$database" ]; then
+            database="$(curl -fsS --max-time 25 -X POST -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+              -H 'Content-Type: application/json' --data '{"name":"woodela-admin-preview"}' "$endpoint" |
+              jq -er --arg name "$name" 'select(.success) | .result | select(.name==$name) | .uuid')"
+          fi
+          [[ "$database" =~ ^[a-fA-F0-9-]{36}$ ]]
+          config=cloudflare/admin-preview.ci.toml
+          sed "s/00000000-0000-0000-0000-000000000000/$database/" cloudflare/admin-preview.toml > "$config"
+          cat >> "$config" <<'TOML'
+
+          [vars]
+          ADMIN_KEY_HASH = "24e4d116547dcd8bc196555277d26de146131a16cf2d1e5cbb5682687a4b7391"
+          TOML
+          wrangler="$RUNNER_TEMP/tools/node_modules/.bin/wrangler"
+          stage='Migrating and seeding the isolated admin database'
+          "$wrangler" d1 migrations apply "$name" --remote --config "$config"
+          "$wrangler" d1 execute "$name" --remote --config "$config" --file dist/admin-seed.sql --yes
+          stage='Deploying the isolated admin Worker'
+          "$wrangler" deploy --config "$config"
+          stage='Verifying the preview and unauthenticated denial'
+          url=https://woodela-admin-preview.fluff-peanut.workers.dev
+          curl -fsS --retry 5 --retry-all-errors --max-time 20 "$url/" | grep -F 'إدارة WOODELA'
+          test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$url/api/orders")" = 401
+          state=success
+          stage='Admin preview deployed and protected'
