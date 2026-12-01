@@ -39,7 +39,9 @@ jobs:
           assert config['name'] == 'woodela-production' and not {'route', 'routes'}.intersection(config)
           binding, = config['d1_databases']
           assert binding['binding'] == 'PRODUCTION_ORDERS' and binding['database_name'] == 'woodela-orders-production'
-          for node in ElementTree.parse(root / 'sitemap.xml').findall('.//{*}loc'):
+          nodes = ElementTree.parse(root / 'sitemap.xml').findall('{*}url/{*}loc')
+          assert len(nodes) == 14
+          for node in nodes:
               dest = urlparse(node.text)
               assert dest.scheme == 'https' and dest.netloc == 'woodela.com'
               asset = root / (dest.path.lstrip('/') or 'index.html')
