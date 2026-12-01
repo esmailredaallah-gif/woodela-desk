@@ -33,7 +33,7 @@ jobs:
           cleanup() {
             exit_code=$?
             if [ "$installed" = true ]; then
-              if ! "$wrangler" secret delete PRODUCTION_ORDERS_ADMIN_TOKEN --config "$config"; then
+              if ! cf -X DELETE "$secret_api/PRODUCTION_ORDERS_ADMIN_TOKEN" | jq -e '.success' >/dev/null; then
                 stage='Temporary verification secret could not be removed'
                 result=failure
                 exit_code=1
@@ -57,15 +57,14 @@ jobs:
             jq -e '.success and ([.result[].name] | contains(["PRODUCTION_TURNSTILE_SECRET"]) and (index("PRODUCTION_ORDERS_ADMIN_TOKEN") == null))' >/dev/null
           read_query="$(jq -cn --arg sql "SELECT rid, cart, delivery, created_at, 'WD-' || order_day || '-' || (1000 + seq) AS number FROM orders WHERE seq IN (1,2) ORDER BY seq" '{sql:$sql}')"
           cf -H 'Content-Type: application/json' -d "$read_query" "$api/d1/database/$db/query" > "$RUNNER_TEMP/production-proof.json"
-          config=cloudflare/wrangler.orders-production.proof.toml
-          sed "s/00000000-0000-0000-0000-000000000000/$db/" cloudflare/wrangler.orders-production.toml > "$config"
-          npm install --prefix "$RUNNER_TEMP/prod-tools" --no-audit --no-fund --no-save wrangler@4.169.1
-          wrangler="$RUNNER_TEMP/prod-tools/node_modules/.bin/wrangler"
-          "$wrangler" --version
+          secret_api="$api/workers/scripts/woodela-production/secrets"
           stage='Verifying anonymous and authenticated production CSV access'
           admin="$(openssl rand -hex 32)"
           echo "::add-mask::$admin"
-          printf '%s' "$admin" | "$wrangler" secret put PRODUCTION_ORDERS_ADMIN_TOKEN --config "$config"
+          export admin
+          jq -cn '{name:"PRODUCTION_ORDERS_ADMIN_TOKEN",type:"secret_text",text:env.admin}' |
+            cf -X PUT -H 'Content-Type: application/json' --data-binary @- "$secret_api" |
+            jq -e '.success' >/dev/null
           installed=true
           endpoint=https://woodela-production.fluff-peanut.workers.dev/qa-admin/orders.csv
           test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$endpoint")" = 403
