@@ -1,0 +1,36 @@
+name: Check Cloudflare zone access before cutover
+on:
+  push:
+    branches: [release/woodela-production]
+    paths: [.github/workflows/woodela-dns-preflight.yml]
+permissions:
+  statuses: write
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/release/woodela-production'
+    steps:
+      - name: Check zone visibility without writing DNS
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          result=failure
+          stage='Unable to inspect zone'
+          trap 'gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$result" -f context="release/dns-zone-preflight" -f description="$stage" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null' EXIT
+          [[ "$ACCOUNT" =~ ^[0-9a-fA-F]{32}$ ]] && test -n "$CF_TOKEN"
+          status="$(curl -sS --max-time 15 -o "$RUNNER_TEMP/zone.json" -w '%{http_code}' -G \
+            -H "Authorization: Bearer $CF_TOKEN" --data-urlencode 'name=woodela.com' \
+            --data-urlencode "account.id=$ACCOUNT" 'https://api.cloudflare.com/client/v4/zones')"
+          if [ "$status" != 200 ] || ! jq -e '.success == true' "$RUNNER_TEMP/zone.json" >/dev/null; then
+            stage="Existing token cannot inspect the Cloudflare zone (HTTP $status)"
+            echo "$stage"
+            exit 1
+          fi
+          summary="$(jq -r '[.result[] | select(.name == "woodela.com") | .status] | join(",")' "$RUNNER_TEMP/zone.json")"
+          stage="Cloudflare zone state: ${summary:-not found}"
+          echo "$stage"
+          result=success
