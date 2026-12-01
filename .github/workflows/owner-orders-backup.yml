@@ -1,0 +1,53 @@
+name: Encrypted D1 recovery checkpoint
+on:
+  push:
+    branches: [qa/owner-orders-backup]
+    paths: [.github/workflows/owner-orders-backup.yml]
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  checkpoint:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/qa/owner-orders-backup'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Create and validate encrypted recovery checkpoint
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$CLOUDFLARE_API_TOKEN"
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[a-fA-F0-9]{32}$ ]]
+          dir="$(mktemp -d)"
+          trap 'rm -rf "$dir"' EXIT
+          cd "$dir"
+          name=woodela-orders-production
+          npm install --prefix "$dir/tools" --no-audit --no-fund wrangler@4.169.1 >/dev/null 2>&1
+          w="$dir/tools/node_modules/.bin/wrangler"
+          "$w" d1 time-travel info "$name" --json > bookmark.json 2> time-travel.log || { echo 'Time Travel lookup failed'; exit 1; }
+          jq -e '.. | strings | select(test("^[0-9a-f]{8}(-[0-9a-f]{8}){2}-[0-9a-f]+$"))' bookmark.json >/dev/null || { echo 'Bookmark not found'; exit 1; }
+          "$w" d1 export "$name" --remote --skip-confirmation --output=orders.sql > export.log 2>&1 || { echo 'D1 export failed'; exit 1; }
+          sqlite3 :memory: < orders.sql >/dev/null 2>&1 || { echo 'SQLite replay failed'; exit 1; }
+          printf '%s' 'LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUVKekNDQW8rZ0F3SUJBZ0lVVm52dC8zZzZ5bzdqMkk2TjdTbUIyeXN4bUhNd0RRWUpLb1pJaHZjTkFRRUwKQlFBd0l6RWhNQjhHQTFVRUF3d1lWMDlQUkVWTVFTQmlZV05yZFhBZ2NtVmphWEJwWlc1ME1CNFhEVEkyTVRJdwpNVEl4TVRReE5sb1hEVE0yTVRFeU9ESXhNVFF4Tmxvd0l6RWhNQjhHQTFVRUF3d1lWMDlQUkVWTVFTQmlZV05yCmRYQWdjbVZqYVhCcFpXNTBNSUlCb2pBTkJna3Foa2lHOXcwQkFRRUZBQU9DQVk4QU1JSUJpZ0tDQVlFQXVoTmEKTk4rR3Bna2x4eUpmSWhyNk1TVGxITnQ2Y0ZHeTF1THhJSlJuWHUyZHRoNFBuczBNdU14Mk12UWhLZHFnaStzZwp5bGhuenl1b0t0V04vMGJGNjRIcHBMejhlY3RXcXI2OGZiaDZYSXhsOW95UzRhTjlsSmF4L2dBQnlMTytpSzJFClZoeDNtRHAyRlRXS3lmZmJqaWgxajc0WGxLME5PUkF6Tmw5RG0xM2xCOHV2dVpsOXNEWVc3SnpDakZaTGUzdFAKbk5acjlLT01MTEtsdll0VVBXOFVWUkxueThZM3hYOUx5d2hGNUJmTmlITW9YVjVDNDdyMWcyYW5KTDluT1BqTAp6RkhUbkZWODZVOWUzNGo4ZGVVZ3ZZRUFxcWFqVyttSmhxMDdEUVlaVDRib0xGSG5KcDJGQ3V5VHlZbHYxUzFuCmtWZUZ4TXFORkR4bXl1VVM4aG9UTmRCT3ZCNTFwdmF0cUhwdnd5ZlIrajlMYzZJNlB5RU43YXlhMGhwNmhaaXQKbDVjdDFJeVNxdU5USks5Q2d4ZVlIWTdLYzJvd0UrSkVicFZSdlZ5ZGxSRWt0N2tLYWxXNkZoYmJhdDNCZ1UvcAprMytzRGZYQTlrYVBQUXIzdUpwZ0NEZndZdGVrdmRSN2tYdG1laEZnQXcxRUI0aUdQdzViTi9mRWdldkhBZ01CCkFBR2pVekJSTUIwR0ExVWREZ1FXQkJSbWd0UkNDdWxhQWt3Z1lveHd0NUxnZTcyZ1p6QWZCZ05WSFNNRUdEQVcKZ0JSbWd0UkNDdWxhQWt3Z1lveHd0NUxnZTcyZ1p6QVBCZ05WSFJNQkFmOEVCVEFEQVFIL01BMEdDU3FHU0liMwpEUUVCQ3dVQUE0SUJnUUJSaFNVZE14aitzWDR6RHdVTmVJZ0tnODFuYUVmOVNZMENXUThUYXJlMUcraFNlYTFBCkNnNStEUko5eEhhQi9URk56aFpkYVMxUFk1a3QvbWk3a0R1c0E1OFhydy8wVkxKRGZEeEtSY201OTVzRjg1dXMKSHRma2pmZmRjNFlab2tpNm9EZGg1RFVNVldDWE5sb0ZWOC81YVNEbHNjVnp6ZHVaV0tUUm5UelgwYXNqdVZTNApWZlRIZGwyUU5qcGxLNXg5OUtCT2dQMDJtMjV0NUdIN3NXRkVSMjN3Z0NhY2owYVBtODZxRHJmMHEwS3pXRGh3Ck9MNkxCWGtmVlVPdlVhZmMxbFh3TlVOYXNGVks2VHQzQ2ZJbHQ1dWg3NWt0RUwwZGhZZzVER0x2MUN3RVVqbzQKYUtnSXZGUjRwTno3aHFzRTV1ODJUT3ZobTJtWU9wbkljYVJVWFdTMzFydEt4dnlMcHNkZlNJR0kwU0RvZkpiTgo5aW5RR1VVMGNyczlPTmtiMEFPdnJkZFg3bTd2cG91RG40V0VlWkJ3NmsyU2tuM3hjeG4yMHExbXRZQ0R3T3hXCmhjOHloUWRrRm5vbWpqcEpyMUg2Y0pCdU5MaU9MMnU0bVhidWM4d3QzYVYxWW9YTmZWWHBkdGdmWk1aU1JuTlcKMCtKOElpUHVNVlV4UWlZPQotLS0tLUVORCBDRVJUSUZJQ0FURS0tLS0tCg==' | base64 -d > recipient.pem
+          out="$RUNNER_TEMP/woodela-encrypted"
+          mkdir -p "$out"
+          tar -czf - orders.sql bookmark.json | openssl cms -encrypt -binary -aes-256-gcm -outform DER -out "$out/WOODELA-D1-backup.cms" recipient.pem
+          cd "$out"
+          sha256sum WOODELA-D1-backup.cms > SHA256SUMS
+          test -s WOODELA-D1-backup.cms
+      - uses: actions/upload-artifact@v4
+        with:
+          name: woodela-encrypted-checkpoint
+          path: ${{ runner.temp }}/woodela-encrypted/
+          retention-days: 30
+          if-no-files-found: error
+      - name: Record successful recovery checkpoint
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=success -f context=qa/encrypted-d1-checkpoint -f description='Encrypted export and recovery bookmark verified' -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
