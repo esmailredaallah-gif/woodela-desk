@@ -1,0 +1,54 @@
+name: Compare pending Cloudflare DNS with Dynadot
+on:
+  push:
+    branches: [release/woodela-production]
+    paths: [.github/workflows/woodela-dns-compare.yml]
+permissions:
+  statuses: write
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    if: github.repository == 'esmailredaallah-gif/woodela-desk'
+    steps:
+      - name: Compare records directly at all four nameservers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          result=failure
+          stage='DNS comparison did not complete'
+          trap 'gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$result" -f context="release/dns-record-parity" -f description="$stage" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null' EXIT
+          command -v dig >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq dnsutils; }
+          python3 - <<'PY'
+          import re, subprocess
+          from concurrent.futures import ThreadPoolExecutor
+          checks=[
+            ('woodela.com','MX'), ('woodela.com','TXT'),
+            ('_dmarc.woodela.com','TXT'), ('default._domainkey.woodela.com','CNAME'),
+            ('woodela.com','A'), ('woodela.com','AAAA'), ('www.woodela.com','CNAME'),
+            ('www.woodela.com','A'), ('woodela.com','CAA'),
+          ]
+          servers=['ns1.dyna-ns.net','ns2.dyna-ns.net','harvey.ns.cloudflare.com','molly.ns.cloudflare.com']
+          def read(args):
+            server,(name,kind)=args
+            out=subprocess.check_output(['dig','@'+server,name,kind,'+norecurse','+time=4','+tries=1','+noall','+comments','+answer'],text=True)
+            status=re.search(r'status: (\w+)',out)
+            flags=re.search(r'flags: ([^;]*);',out)
+            if not status or not flags or 'aa' not in flags[1].split() or status[1] not in ('NOERROR','NXDOMAIN'):
+              return 'NOT AUTHORITATIVE'
+            return sorted(x.split(None,4)[4] for x in out.splitlines() if x and not x.startswith(';') and len(x.split(None,4))==5 and x.split(None,4)[3]==kind)
+          with ThreadPoolExecutor(max_workers=12) as pool:
+            result=dict(zip([(s,q) for s in servers for q in checks],pool.map(read,[(s,q) for s in servers for q in checks])))
+          failed=[]
+          for i,q in enumerate(checks):
+            rr=[result[s,q] for s in servers]
+            print(' '.join(q), ' | '.join(f'{s}: {r}' for s,r in zip(servers,rr)))
+            if (i<4 and (not rr[0] or isinstance(rr[0],str))) or any(x!=rr[0] for x in rr[1:]) or any(isinstance(x,str) for x in rr):
+              failed.append(' '.join(q))
+          if failed:
+            raise SystemExit('Differences to review before cutover: '+', '.join(failed))
+          print('Mail, verification and web records match on both Cloudflare nameservers.')
+          PY
+          stage='Both pending Cloudflare nameservers match Dynadot mail and web records'
+          result=success
