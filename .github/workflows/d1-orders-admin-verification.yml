@@ -8,12 +8,22 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 6
     if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/qa/d1-orders'
     concurrency:
       group: woodela-hosted-d1-qa
       cancel-in-progress: false
     steps:
+      - name: Wait for the diagnostic QA version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in $(seq 1 24); do
+            state="$(gh api "repos/$GITHUB_REPOSITORY/commits/855acbbcfa1f27fd6275c478082bef5db87ae178/status" --jq '.statuses[] | select(.context == "qa/d1-hosted") | .state')"
+            if [ -n "$state" ]; then break; fi
+            sleep 6
+          done
+          test -n "$state"
       - name: Verify only the known synthetic order
         env:
           CF_TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
@@ -63,7 +73,7 @@ jobs:
 
           def known_row():
               result = cloud(f'/d1/database/{db}/query', 'POST', {
-                  'sql': "SELECT rid,cart,delivery FROM orders WHERE 'WD-' || order_day || '-' || (1000 + seq) = ?",
+                  'sql': "SELECT rid,cart,delivery,created_at FROM orders WHERE 'WD-' || order_day || '-' || (1000 + seq) = ?",
                   'params': ['WD-261130-1001']})
               rows = result[0]['results']
               if len(rows) != 1:
@@ -114,7 +124,9 @@ jobs:
               records = list(csv.DictReader(io.StringIO(contents.decode('utf-8-sig'))))
               matching = [item for item in records if item['request_id'] == row['rid']]
               expected = dict(zip(['customer_name','mobile','governorate','city','address','notes'], delivery))
-              if len(matching) != 1 or any(matching[0].get(k) != v for k,v in expected.items()) or matching[0].get('total') != str(cart[-1]):
+              expected.update(order_number='WD-261130-1001', request_id=row['rid'], created_at=row['created_at'],
+                              items=str(cart[1]), subtotal=str(cart[2]), shipping=str(cart[3]), total=str(cart[4]))
+              if len(matching) != 1 or any(matching[0].get(k) != v for k,v in expected.items()):
                   raise RuntimeError('QA CSV did not match the saved synthetic order')
               print('Authenticated CSV matched all synthetic delivery fields and total; anonymous access rejected')
           finally:
