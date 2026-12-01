@@ -1,0 +1,35 @@
+name: Diagnose live order reader with aggregate only
+on:
+  push:
+    branches: [qa/live-order-reader-diagnostics]
+    paths: [.github/workflows/live-reader-diagnostics.yml]
+permissions:
+  statuses: write
+jobs:
+  diagnose:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify production database and protected endpoints without customer data
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          CF_ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$CF_ACCOUNT" =~ ^[a-fA-F0-9]{32}$ ]]
+          root="https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/d1/database"
+          cf() { curl -fsS --max-time 20 -H "Authorization: Bearer $CF_TOKEN" "$@"; }
+          db="$(cf "$root?name=woodela-orders-production" | jq -er '[.result[] | select(.name == "woodela-orders-production")] | select(length==1) | .[0].uuid')"
+          [[ "$db" =~ ^[a-fA-F0-9-]{36}$ ]]
+          sql="SELECT count(*) AS test_order, min(json_extract(cart,'\$[4]')) AS total FROM orders WHERE seq=4 AND order_day='261201'"
+          result="$(cf -H 'Content-Type: application/json' --data "$(jq -cn --arg sql "$sql" '{sql:$sql}')" "$root/$db/query" | jq -ce 'select(.success) | .result[0] | select(.success) | .results[0]')"
+          printf '%s' "$result" | jq -e '.test_order==1 and .total==495' >/dev/null
+          sql="SELECT count(*) AS invalid_rows FROM orders WHERE CASE WHEN json_valid(cart)=0 OR json_valid(delivery)=0 THEN 1 WHEN json_type(cart)<>'array' OR json_type(delivery)<>'array' OR coalesce(json_type(cart,'\$[1]'),'')<>'text' THEN 1 ELSE json_valid(json_extract(cart,'\$[1]'))=0 END"
+          result="$(cf -H 'Content-Type: application/json' --data "$(jq -cn --arg sql "$sql" '{sql:$sql}')" "$root/$db/query" | jq -ce 'select(.success) | .result[0] | select(.success) | .results[0]')"
+          printf 'Malformed order payload count: %s\n' "$(printf '%s' "$result" | jq -er '.invalid_rows')"
+          test "$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' 'https://woodela-owner-orders-reader.fluff-peanut.workers.dev/list?before=1')" = 403
+          code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' 'https://woodela-admin-review.deluxeluck128.chatgpt.site/api/production-orders')"
+          [[ "$code" =~ ^(401|403)$ ]]
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=success -f context=qa/live-reader-diagnostics -f description='D1 exact test order and private unauthenticated denials verified' -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
