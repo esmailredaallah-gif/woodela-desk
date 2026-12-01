@@ -1,0 +1,57 @@
+name: Deploy owner read-only orders gateway
+on:
+  push:
+    branches: [qa/owner-orders-reader]
+    paths: [.github/workflows/owner-orders-reader.yml]
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  reader:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/qa/owner-orders-reader'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Deploy isolated signed read-only gateway
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN"
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[a-fA-F0-9]{32}$ ]]
+          root="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database"
+          db="$(curl -fsS --max-time 20 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$root?name=woodela-orders-production" | jq -er '[.result[] | select(.name == "woodela-orders-production")] | select(length==1) | .[0].uuid')"
+          [[ "$db" =~ ^[a-fA-F0-9-]{36}$ ]]
+          cp cloudflare/owner-orders-reader.mjs "$RUNNER_TEMP/index.mjs"
+          cat > "$RUNNER_TEMP/reader.toml" <<CONFIG
+          name = "woodela-owner-orders-reader"
+          main = "index.mjs"
+          compatibility_date = "2026-11-25"
+          workers_dev = true
+          preview_urls = false
+          routes = []
+          [vars]
+          OWNER_READER_PUBLIC_KEY = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAydpiR3JITDAlmIf877zFZ/N+SQQgITSoDDLV+klYP6v3RnlJFbnIIFxgQhQVZRsJnLy/sQMcjLPajWRo3+iKVW3uJyC2nCGqItjEGpAlRx93oTdy9ISrng3HA/auHJ0Bi8XBTy6EXbBOb/z281gNZMupav9g1e0D5xUp17t01oGBLgWTVdaxv/j8/ReS3ouT4pOWaWAZ38/Lr2yXNIpFt3RXE2h/68zMjNe8Gb5FBrpHLP+IwpQ1X4SCRVVmWZujtft1rWfd47WL5jdB7IU+gi1weWPYH7iXxB5Bg2h378u2WYeYfkFuZrwyPZ7XSfCLTLFy06qJ+QNiNgRq7VDhIwIDAQAB"
+          [[d1_databases]]
+          binding = "PRODUCTION_ORDERS"
+          database_name = "woodela-orders-production"
+          database_id = "$db"
+          CONFIG
+          npm install --prefix "$RUNNER_TEMP/tools" --no-audit --no-fund wrangler@4.169.1 >/dev/null 2>&1
+          "$RUNNER_TEMP/tools/node_modules/.bin/wrangler" deploy --config "$RUNNER_TEMP/reader.toml"
+          endpoint=https://woodela-owner-orders-reader.fluff-peanut.workers.dev/list
+          for attempt in {1..12}; do
+            test "$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$endpoint")" = 403 && break
+            sleep 2
+          done
+          test "$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$endpoint")" = 403
+          test "$(curl -sS --max-time 10 -X POST -o /dev/null -w '%{http_code}' "$endpoint")" = 403
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=success -f context=qa/signed-reader-live -f description='Signed read-only gateway deployed; unsigned requests denied' -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" >/dev/null
