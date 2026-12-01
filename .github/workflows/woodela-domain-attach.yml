@@ -1,0 +1,48 @@
+name: Attach approved WOODELA production domain
+on:
+  push:
+    branches: [release/woodela-production]
+    paths: [.github/workflows/woodela-domain-attach.yml]
+permissions:
+  statuses: write
+jobs:
+  attach:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Attach the apex only after activation on Free
+        env:
+          TOKEN: ${{ secrets.WOODELA_CUTOVER_CLOUDFLARE_TOKEN || secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          result=failure
+          stage='Checking Cloudflare zone access'
+          trap 'gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$result" -f context="release/domain-attach" -f description="$stage" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null' EXIT
+          api=https://api.cloudflare.com/client/v4
+          cf() { curl -sS --max-time 15 -H "Authorization: Bearer $TOKEN" "$@"; }
+          for i in $(seq 1 14); do
+            zone="$(cf -G --data-urlencode name=woodela.com --data-urlencode "account.id=$ACCOUNT" "$api/zones" | jq -c 'select(.success) | .result[] | select(.name=="woodela.com")')"
+            if [ -z "$zone" ]; then stage='Token cannot see woodela.com zone'; echo "$stage"; exit 1; fi
+            status="$(jq -r .status <<< "$zone")"
+            echo "Zone status: $status"
+            if [ "$status" = active ]; then break; fi
+            sleep 12
+          done
+          stage='Cloudflare zone is not active yet'
+          test "$status" = active
+          stage='Cloudflare plan could not be confirmed as Free'
+          jq -e '(.plan.name | ascii_downcase | startswith("free"))' <<< "$zone" >/dev/null
+          id="$(jq -er .id <<< "$zone")"
+          body="$(jq -cn --arg id "$id" '{zone_id:$id,hostname:"woodela.com",service:"woodela-production",environment:"production"}')"
+          code="$(cf -X PUT -H 'Content-Type: application/json' --data "$body" -o "$RUNNER_TEMP/attach.json" -w '%{http_code}' "$api/accounts/$ACCOUNT/workers/domains")"
+          if ! jq -e '.success == true' "$RUNNER_TEMP/attach.json" >/dev/null; then
+            stage="Cloudflare rejected apex Worker attachment (HTTP $code)"
+            echo "$stage"
+            jq -r '.errors[]? | [.code,.message] | @tsv' "$RUNNER_TEMP/attach.json"
+            exit 1
+          fi
+          result=success
+          stage='Cloudflare attached woodela.com to woodela-production'
+          echo "$stage"
