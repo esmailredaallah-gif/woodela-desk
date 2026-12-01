@@ -60,10 +60,12 @@ jobs:
           assert re.fullmatch('[0-9a-f]{64}',admin)
           code,_,payload=get(csvurl,admin)
           assert code==200
-          records={r['order_number']:r for r in csv.DictReader(io.StringIO(payload.lstrip('\ufeff')))}
-          for number,wanted in [('WD-261201-1001',('435','60','495')),('WD-261201-1002',('1050','0','1050'))]:
+          rows=list(csv.DictReader(io.StringIO(payload.lstrip('\ufeff'))))
+          assert sum(r['order_number']=='WD-261201-1003' for r in rows)==1
+          records={r['order_number']:r for r in rows}
+          for number,wanted in [('WD-261201-1001',('435','60','495')),('WD-261201-1002',('1050','0','1050')),('WD-261201-1003',('435','60','495'))]:
               row=records[number]
               assert tuple(row[k] for k in ('subtotal','shipping','total'))==wanted
-          print('Official protected CSV denies unauthenticated access and confirms both existing production shipping checks.',flush=True)
+          print('Official protected CSV denies unauthenticated access and confirms the official-domain test order and production shipping checks.',flush=True)
           PY
           result=success
