@@ -23,22 +23,15 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
           GH_TOKEN: ${{ github.token }}
+          admin: ${{ secrets.WOODELA_PRODUCTION_ORDERS_ADMIN_TOKEN }}
           WRANGLER_SEND_METRICS: 'false'
         run: |
           set -eu
           umask 077
           result=failure
           stage='Checking separate production database and the Worker credentials'
-          installed=false
           cleanup() {
             exit_code=$?
-            if [ "$installed" = true ]; then
-              if ! cf -X DELETE "$secret_api/PRODUCTION_ORDERS_ADMIN_TOKEN" | jq -e '.success' >/dev/null; then
-                stage='Temporary verification secret could not be removed'
-                result=failure
-                exit_code=1
-              fi
-            fi
             rm -f "$RUNNER_TEMP/production-proof.csv" "$RUNNER_TEMP/production-proof.json"
             gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
               -f state="$result" -f context='release/production-orders-verified' -f description="$stage" \
@@ -47,6 +40,7 @@ jobs:
           }
           trap cleanup EXIT
           test -n "$CLOUDFLARE_API_TOKEN"
+          [[ "$admin" =~ ^[a-f0-9]{64}$ ]]
           [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[a-fA-F0-9]{32}$ ]]
           api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
           cf() { curl -fsS --max-time 20 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$@"; }
@@ -54,20 +48,21 @@ jobs:
           [[ "$db" =~ ^[a-fA-F0-9-]{36}$ ]]
           test "$db" != '1e420226-9e52-4de5-ad14-f625731a3c7f'
           cf "$api/workers/scripts/woodela-production/secrets" |
-            jq -e '.success and ([.result[].name] | contains(["PRODUCTION_TURNSTILE_SECRET"]) and (index("PRODUCTION_ORDERS_ADMIN_TOKEN") == null))' >/dev/null
+            jq -e '.success and ([.result[].name] | contains(["PRODUCTION_TURNSTILE_SECRET"]))' >/dev/null
           read_query="$(jq -cn --arg sql "SELECT rid, cart, delivery, created_at, 'WD-' || order_day || '-' || (1000 + seq) AS number FROM orders WHERE seq IN (1,2) ORDER BY seq" '{sql:$sql}')"
           cf -H 'Content-Type: application/json' -d "$read_query" "$api/d1/database/$db/query" > "$RUNNER_TEMP/production-proof.json"
           secret_api="$api/workers/scripts/woodela-production/secrets"
           stage='Verifying anonymous and authenticated production CSV access'
-          admin="$(openssl rand -hex 32)"
-          echo "::add-mask::$admin"
-          export admin
           jq -cn '{name:"PRODUCTION_ORDERS_ADMIN_TOKEN",type:"secret_text",text:env.admin}' |
             cf -X PUT -H 'Content-Type: application/json' --data-binary @- "$secret_api" |
             jq -e '.success' >/dev/null
-          installed=true
           endpoint=https://woodela-production.fluff-peanut.workers.dev/qa-admin/orders.csv
           test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$endpoint")" = 403
+          wrong="$(openssl rand -hex 32)"
+          test "$(printf 'header = "Authorization: Bearer %s"\n' "$wrong" |
+            curl -sS --max-time 15 --config - -o /dev/null -w '%{http_code}' "$endpoint")" = 403
+          unset wrong
+          echo 'Anonymous and incorrect-token CSV requests rejected.'
           for delay in 0 4 8; do
             sleep "$delay"
             code="$(printf 'header = "Authorization: Bearer %s"\n' "$admin" |
