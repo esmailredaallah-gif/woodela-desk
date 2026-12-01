@@ -33,4 +33,18 @@ jobs:
           summary="$(jq -r '[.result[] | select(.name == "woodela.com") | .status] | join(",")' "$RUNNER_TEMP/zone.json")"
           stage="Cloudflare zone state: ${summary:-not found}"
           echo "$stage"
+          if [ -z "$summary" ]; then
+            payload="$(jq -cn --arg account "$ACCOUNT" '{account:{id:$account},name:"woodela.com",type:"full",jump_start:false}')"
+            status="$(curl -sS --max-time 20 -X POST -o "$RUNNER_TEMP/created.json" -w '%{http_code}' \
+              -H "Authorization: Bearer $CF_TOKEN" -H 'Content-Type: application/json' \
+              --data "$payload" 'https://api.cloudflare.com/client/v4/zones')"
+            if ! jq -e '.success == true' "$RUNNER_TEMP/created.json" >/dev/null; then
+              stage="Cloudflare declined pending zone creation (HTTP $status)"
+              echo "$stage"
+              jq -r '.errors[]?.code' "$RUNNER_TEMP/created.json"
+              exit 1
+            fi
+            jq -r '.result | {name,status,plan:.plan.name,name_servers}' "$RUNNER_TEMP/created.json"
+            stage='Created pending Cloudflare zone; no nameservers or DNS were changed'
+          fi
           result=success
