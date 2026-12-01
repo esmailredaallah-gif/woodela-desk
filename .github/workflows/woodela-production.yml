@@ -56,6 +56,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
           SITE_KEY: ${{ vars.WOODELA_PRODUCTION_TURNSTILE_SITE_KEY }}
           TURNSTILE_SECRET: ${{ secrets.WOODELA_PRODUCTION_TURNSTILE_SECRET }}
+          ORDER_ADMIN: ${{ secrets.WOODELA_PRODUCTION_ORDERS_ADMIN_TOKEN }}
           WRANGLER_SEND_METRICS: 'false'
         run: |
           set -eu
@@ -66,22 +67,9 @@ jobs:
               -f state="$state" -f context="release/woodela-production" -f description="$stage" \
               -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
           }
-          admin_installed=false
-          cleanup() {
-            result=$?
-            if [ "$admin_installed" = true ]; then
-              if ! "$wrangler" secret delete PRODUCTION_ORDERS_ADMIN_TOKEN --config "$config"; then
-                state=failure
-                stage='Temporary production admin credential cleanup requires attention'
-                result=1
-              fi
-            fi
-            report
-            exit "$result"
-          }
-          trap cleanup EXIT
+          trap report EXIT
           missing=()
-          for key in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID SITE_KEY TURNSTILE_SECRET; do
+          for key in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID SITE_KEY TURNSTILE_SECRET ORDER_ADMIN; do
             if [ -z "${!key}" ]; then missing+=("$key"); fi
           done
           if [ "${#missing[@]}" != 0 ]; then
@@ -90,8 +78,7 @@ jobs:
             exit 1
           fi
           [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[a-fA-F0-9]{32}$ ]]
-          export ORDER_ADMIN="$(openssl rand -hex 32)"
-          echo "::add-mask::$ORDER_ADMIN"
+          [[ "$ORDER_ADMIN" =~ ^[a-f0-9]{64}$ ]]
           [[ "$SITE_KEY" =~ ^[a-zA-Z0-9_-]{15,64}$ ]]
           test "$SITE_KEY" != '0x4AAAAAAGaMEBEtuGx7J6xk'
           test "$TURNSTILE_SECRET" != '1x0000000000000000000000000000000AA'
@@ -124,7 +111,6 @@ jobs:
           stage='Applying production-only Worker secrets'
           jq -cn '{PRODUCTION_TURNSTILE_SECRET:env.TURNSTILE_SECRET,PRODUCTION_ORDERS_ADMIN_TOKEN:env.ORDER_ADMIN}' |
             "$wrangler" secret bulk --config "$config"
-          admin_installed=true
           stage='Checking detached production storefront and CSV access'
           origin=https://woodela-production.fluff-peanut.workers.dev
           curl -fsS --max-time 20 -D "$RUNNER_TEMP/headers" "$origin/" -o "$RUNNER_TEMP/home"
