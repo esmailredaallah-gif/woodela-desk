@@ -84,6 +84,9 @@ jobs:
           admin = os.environ.get('QA_ADMIN', '')
           if admin and not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', admin):
               raise SystemExit('GitHub QA admin secret has an invalid format: expected 32–128 ASCII letters, numbers, hyphens or underscores')
+          if admin:
+              names = {item['name'] for item in cloud(endpoint)}
+              print('QA Worker admin secret binding exists:', binding in names)
           temporary = False
           if not admin:
               names = {item['name'] for item in cloud(endpoint)}
@@ -103,6 +106,8 @@ jobs:
                   if status == 200: break
                   if status != 403: break
               if status != 200:
+                  json_status, _ = request(origin + '/qa-admin/orders', headers={'Authorization':'Bearer ' + admin})
+                  print(f'Authenticated QA JSON status: {json_status}')
                   raise RuntimeError(f'Authenticated QA CSV failed with HTTP {status}')
               records = list(csv.DictReader(io.StringIO(contents.decode('utf-8-sig'))))
               matching = [item for item in records if item['request_id'] == row['rid']]
