@@ -1,0 +1,69 @@
+name: Verify official WOODELA storefront
+on:
+  push:
+    branches: [release/woodela-production]
+    paths: [.github/workflows/woodela-official-check.yml]
+permissions:
+  statuses: write
+jobs:
+  verify:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify official HTTPS, public pages, mail DNS and protected CSV
+        env:
+          ADMIN: ${{ secrets.WOODELA_PRODUCTION_ORDERS_ADMIN_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          result=failure
+          trap 'gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$result" -f context="release/official-live" -f description="Official Worker, HTTPS, SEO, mail DNS, and production CSV" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null' EXIT
+          python3 - <<'PY'
+          import csv, io, json, os, re, subprocess
+          from concurrent.futures import ThreadPoolExecutor
+          from xml.etree import ElementTree
+          from urllib.parse import urlencode
+          origin='https://woodela.com'
+          def get(url, admin=None):
+              cmd=['curl','-sS','--max-time','12','-D','-','-w','\n%{http_code}',url]
+              if admin: cmd += ['--config','-']
+              raw=subprocess.run(cmd,input=('header = "Authorization: Bearer '+admin+'"\n') if admin else None,stdout=subprocess.PIPE,text=True,check=True).stdout
+              raw,code=raw.rsplit('\n',1)
+              head,body=raw.split('\n\n',1)
+              return int(code),head,body
+          home=get(origin+'/')
+          print('Official home:',home[0], 'D1 checkout:', 'const GOOGLE_SHEETS_WEBAPP_URL="/qa-orders";' in home[2],flush=True)
+          assert home[0]==200 and 'const GOOGLE_SHEETS_WEBAPP_URL="/qa-orders";' in home[2]
+          assert 'noindex' not in home[1].lower()
+          code,_,robots=get(origin+'/robots.txt')
+          assert code==200 and 'Allow: /' in robots and not re.search(r'^Disallow:\s*/\s*$',robots,re.M)
+          assert 'Sitemap: https://woodela.com/sitemap.xml' in robots
+          code,_,sitemap=get(origin+'/sitemap.xml')
+          assert code==200
+          urls=[n.text for n in ElementTree.fromstring(sitemap).findall('{*}url/{*}loc')]
+          assert len(urls)==14 and all(u.startswith(origin+'/') for u in urls)
+          def check(url):
+              code,hd,html=get(url)
+              assert code==200 and 'noindex' not in hd.lower()
+              assert not re.search(r'<meta[^>]+name=["\']robots["\'][^>]+noindex',html,re.I)
+              assert any(f'href="{url}"' in tag for tag in re.findall(r'<link\b[^>]*\brel="canonical"[^>]*>',html))
+          with ThreadPoolExecutor(max_workers=6) as pool: list(pool.map(check,urls))
+          print('HTTPS, sitemap, robots and canonical: 14 pages verified',flush=True)
+          for name,kind,match in [('woodela.com','NS','harvey.ns.cloudflare.com'),('woodela.com','NS','molly.ns.cloudflare.com'),('woodela.com','MX','webhost.dynadot.com'),('woodela.com','TXT','v=spf1'),('_dmarc.woodela.com','TXT','v=DMARC1'),('default._domainkey.woodela.com','CNAME','clients._domainkey.webhost.dynadot.com')]:
+              code,_,body=get('https://dns.google/resolve?'+urlencode(dict(name=name,type=kind)))
+              assert code==200 and any(match in x['data'] for x in json.loads(body).get('Answer',[])), (name,kind)
+          print('Public mail DNS and both Cloudflare nameservers verified',flush=True)
+          csvurl=origin+'/qa-admin/orders.csv'
+          assert get(csvurl)[0]==403
+          admin=os.environ['ADMIN']
+          assert re.fullmatch('[0-9a-f]{64}',admin)
+          code,_,payload=get(csvurl,admin)
+          assert code==200
+          records={r['order_number']:r for r in csv.DictReader(io.StringIO(payload.lstrip('\ufeff')))}
+          for number,wanted in [('WD-261201-1001',('435','60','495')),('WD-261201-1002',('1050','0','1050'))]:
+              row=records[number]
+              assert tuple(row[k] for k in ('subtotal','shipping','total'))==wanted
+          print('Official protected CSV denies unauthenticated access and confirms both existing production shipping checks.',flush=True)
+          PY
+          result=success
