@@ -45,7 +45,7 @@ jobs:
                       return r.status, r.read()
               except HTTPError as e:
                   if url.startswith(origin + '/qa-admin/'):
-                      print(f'QA CSV HTTP {e.code}; cache={e.headers.get("Cache-Control", "absent")}; mitigated={e.headers.get("cf-mitigated", "absent")}')
+                      print(f'QA CSV HTTP {e.code}; worker={e.headers.get("X-Woodela-QA-Handler", "absent")}; mitigated={e.headers.get("cf-mitigated", "absent")}')
                   return e.code, b''
 
           def cloud(path, method='GET', data=None):
@@ -70,6 +70,8 @@ jobs:
                   raise RuntimeError('Expected one stored synthetic QA order')
               return rows[0]
 
+          status, home = request(origin + '/')
+          print('QA home HTTP', status, 'checkout enabled:', b'const GOOGLE_SHEETS_WEBAPP_URL="/qa-orders";' in home)
           row = known_row()
           cart = json.loads(row['cart'])
           delivery = json.loads(row['delivery'])
