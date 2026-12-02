@@ -50,6 +50,7 @@ insert.run('real-fixture','','','261202');
 const payloads=[];
 const fakePush=async request=>{
   assert.equal(request.url,device.endpoint);
+  assert.equal(request.redirect,"manual");
   assert.equal(request.headers.get('Content-Encoding'),'aes128gcm');
   const [,token,applicationKey]=/^vapid t=([^,]+), k=(.+)$/.exec(request.headers.get('Authorization'));
   assert.equal(applicationKey,vapidPublic(vapid));

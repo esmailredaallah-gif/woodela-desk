@@ -119,7 +119,7 @@ jobs:
             jq -cn --arg sql "$1" '{sql:$sql}' | cf -H 'Content-Type: application/json' --data-binary @- "$api/d1/database/$db/query"
           }
           # Re-run only the last unrecorded test. The original row identifies the same device.
-          query "UPDATE owner_push_devices SET test_pending=1,test_result=NULL WHERE test_requested=1796193824 AND test_pending=0 AND test_result='encoding' AND (SELECT count(*) FROM owner_push_devices WHERE test_requested=1796193824)=1" >/dev/null
+          query "UPDATE owner_push_devices SET test_pending=1,test_result=NULL WHERE test_requested=1796193824 AND test_pending=0 AND test_result LIKE 'encoding%' AND (SELECT count(*) FROM owner_push_devices WHERE test_requested=1796193824)=1" >/dev/null
           for try in {1..12}; do
             result="$(query 'SELECT test_pending,test_result,test_http FROM owner_push_devices WHERE test_requested=1796193824' |
               jq -r '.result[0].results[0] | if .==null then "no matching test" elif .test_pending==1 then "queued" else (.test_result // "claimed without result")+" HTTP "+((.test_http // 0)|tostring) end')"

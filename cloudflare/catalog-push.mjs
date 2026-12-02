@@ -52,7 +52,7 @@ export async function pushRequest(subscription,payload,vapid) {
     const signature=base64(new Uint8Array(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},signingKey,utf8.encode(input))));
     const authorization='vapid t='+input+'.'+signature+', k='+vapidPublic(vapid);
     stage='request';
-    return new Request(endpoint,{method:'POST',redirect:'error',headers:{
+    return new Request(endpoint,{method:'POST',redirect:'manual',headers:{
       Authorization:authorization,'Content-Encoding':'aes128gcm','Content-Type':'application/octet-stream',
       TTL:'600',Urgency:'high',
     },body:join(salt,new Uint8Array([0,0,16,0,65]),publicKey,ciphertext)});
