@@ -29,7 +29,8 @@ function orderFor(row) {
 export default {
   async scheduled(_controller,env) {
     if(env.WOODELA_PUSH_ENABLED==='enabled'&&env.WOODELA_PUSH_VAPID)
-      await dispatchOwnerPush(env.PRODUCTION_ORDERS,JSON.parse(env.WOODELA_PUSH_VAPID),TEST_ORDERS);
+      await dispatchOwnerPush(env.PRODUCTION_ORDERS,JSON.parse(env.WOODELA_PUSH_VAPID),TEST_ORDERS,fetch,
+        {retry:env.WOODELA_PUSH_RETRY==='enabled'});
   },
   async fetch(request,env) {
     const url=new URL(request.url);

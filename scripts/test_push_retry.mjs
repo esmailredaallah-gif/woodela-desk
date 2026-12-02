@@ -1,0 +1,54 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {DatabaseSync} from 'node:sqlite';
+import {dispatchWithRetry,retryDelay} from '../cloudflare/push-retry.mjs';
+import {pushRequest} from '../cloudflare/catalog-push.mjs';
+const sqlite=new DatabaseSync(':memory:');
+for(const f of ['0001_orders.sql','0004_owner_push.sql','0008_owner_push_retry.sql'])
+ sqlite.exec(readFileSync('cloudflare/d1-qa-migrations/'+f,'utf8'));
+const q=(sql,args=[])=>({bind:(...args)=>q(sql,args),run:async()=>sqlite.prepare(sql).run(...args),
+ all:async()=>({results:sqlite.prepare(sql).all(...args)}),first:async()=>sqlite.prepare(sql).get(...args)});
+const db={prepare:q};
+const device={endpoint:'fixture',subscribed_after:0};
+sqlite.exec("INSERT INTO owner_push_devices(endpoint,subscription,subscribed_after) VALUES('fixture','{}',0)");
+for(let i=1;i<=4;i++)sqlite.prepare('INSERT INTO orders(seq,rid,cart,delivery,order_day) VALUES(?,?,?,?,?)').run(i,'fixture'+i,'[]','[]','261202');
+sqlite.exec("INSERT INTO owner_push_delivery(endpoint,seq) VALUES('fixture',1)");
+const call=[];
+const number=row=>'WD-'+row.order_day+'-'+(1000+row.seq);
+const tests=new Set(['WD-261202-1002']);
+const outcome={stage:'transport'};
+let retry=false;
+const send=async payload=>{
+ call.push(payload.order);
+ if(payload.order==='WD-261202-1004') return {stage:'rejected',http:400};
+ return retry?{stage:'accepted',http:201}:outcome;
+};
+await Promise.all([dispatchWithRetry(db,device,number,tests,send,100),dispatchWithRetry(db,device,number,tests,send,100)]);
+assert.deepEqual(call.sort(),['WD-261202-1003','WD-261202-1004']);
+await dispatchWithRetry(db,device,number,tests,send,159);
+assert.equal(call.length,2);
+outcome.stage='rejected';outcome.http=429;outcome.retryAfter=500;
+await dispatchWithRetry(db,device,number,tests,send,160);
+assert.equal(sqlite.prepare('SELECT due_at FROM owner_push_delivery WHERE seq=3').get().due_at,660);
+retry=true;
+await dispatchWithRetry(db,device,number,tests,send,660);
+await dispatchWithRetry(db,device,number,tests,send,2000);
+assert.deepEqual(sqlite.prepare('SELECT state,attempts FROM owner_push_delivery ORDER BY seq').all().map(r=>[r.state,r.attempts]),
+ [['legacy',0],['skipped',0],['accepted',3],['failed',1]]);
+sqlite.prepare("UPDATE owner_push_delivery SET state='sending',attempts=4,due_at=2100 WHERE seq=4").run();
+await dispatchWithRetry(db,device,number,tests,send,2200);
+assert.equal(sqlite.prepare('SELECT state FROM owner_push_delivery WHERE seq=4').get().state,'failed');
+assert.equal(retryDelay('15'),15);
+assert.equal(retryDelay('Wed, 02 Dec 2026 00:02:00 GMT',Date.parse('2026-12-02T00:00:00Z')),120);
+const pair=await crypto.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},true,['deriveBits']);
+const p256dh=Buffer.from(await crypto.subtle.exportKey('raw',pair.publicKey)).toString('base64url');
+const auth=Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString('base64url');
+const subscription={endpoint:'https://fcm.googleapis.com/wp/fixture',keys:{p256dh,auth}};
+const signing=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+const vapid=await crypto.subtle.exportKey('jwk',signing.privateKey);
+const first={kind:'owner-order',order:'WD-261202-1003',retryVersion:1};
+const requests=await Promise.all([first,first,{...first,order:'WD-261202-1005'}].map(o=>pushRequest(subscription,o,vapid)));
+const topics=requests.map(r=>r.headers.get('Topic'));
+assert.match(topics[0],/^[A-Za-z0-9_-]{1,32}$/);
+assert.equal(topics[0],topics[1]);assert.notEqual(topics[0],topics[2]);
+console.log('PASS isolated push: concurrent lease, network retry, Retry-After, accepted terminal state, permanent errors, legacy/test exclusion, stable Topic.');
