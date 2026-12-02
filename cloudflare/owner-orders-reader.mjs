@@ -20,11 +20,12 @@ export async function authorized(request,url,env,body) {
   } catch { return false; }
 }
 function orderFor(row) {
-  const [,items,subtotal,shipping,total]=JSON.parse(row.cart);
+  const [,items,subtotal,shipping,total,snapshot]=JSON.parse(row.cart);
   const [name,mobile,governorate,city,address,notes]=JSON.parse(row.delivery);
   const number='WD-'+row.order_day+'-'+(1000+row.seq);
   return {seq:row.seq,number,createdAt:row.created_at,items:JSON.parse(items),subtotal,shipping,total,
-    name,mobile,governorate,city,address,notes,isTest:TEST_ORDERS.has(number)};
+    name,mobile,governorate,city,address,notes,isTest:TEST_ORDERS.has(number),
+    itemSnapshots:snapshot?.version===1?snapshot.items:null,discountMinor:snapshot?.version===1?snapshot.discountMinor:null};
 }
 export default {
   async scheduled(_controller,env) {

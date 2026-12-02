@@ -84,7 +84,7 @@ export class QaOrders {
       const row = await this.find(rid);
       const result = { source, request_id: rid, ok: null, pending: true };
       if (row?.done) Object.assign(result, {
-        ok: true, pending: false, order_number: row.number, total: JSON.parse(row.cart).at(-1),
+        ok: true, pending: false, order_number: row.number, total: JSON.parse(row.cart)[4],
       });
       return new Response(callback + '(' + JSON.stringify(result) + ');', {
         headers: { ...headers, 'Content-Type': 'application/javascript; charset=utf-8' },
@@ -128,9 +128,9 @@ export class QaOrders {
           return new Response(null,{status:!data.get('website')&&savedHash===hex&&savedLines===wanted&&Number(data.get('expected_total'))===savedTotal?204:409,headers});
         }
       }
-      const {quote,revision}=await this.quote(data);
+      const {quote,revision,snapshot}=await this.quote(data);
       catalogRevision=revision;
-      cart = JSON.stringify([hex, ...quote]);
+      cart = JSON.stringify([hex,...quote,...(snapshot?[snapshot]:[])]);
     } catch {
       return this.reject();
     }
@@ -179,7 +179,7 @@ export class QaOrders {
     try {
       // Fixed address makes duplicate writes and retries after uncertain delivery safe.
       await createQaSheets(this.getToken, this.env.QA_SHEETS_TAB)
-        .writeAndVerify(row.seq + 1, [row.number, rid, ...JSON.parse(row.cart).slice(1), ...delivery]);
+        .writeAndVerify(row.seq + 1, [row.number, rid, ...JSON.parse(row.cart).slice(1,5), ...delivery]);
       this.sql.exec('UPDATE orders SET done=1 WHERE rid=?', rid);
     } catch {
       return new Response(null, { status: 503, headers });
@@ -227,6 +227,7 @@ export class QaOrders {
     const lines = JSON.parse(data.get('items')).lines;
     if (!Array.isArray(lines) || !lines.length || lines.length > prices.size) throw new Error('Invalid cart');
     const quantities = new Map();
+    const snapshots=[];
     let units = 0;
     let subtotal = 0;
     for (const { sku, qty } of lines) {
@@ -238,16 +239,21 @@ export class QaOrders {
       quantities.set(sku, qty);
       units += qty;
       subtotal += qty * product.price;
+      if(this.env.QA_ORDER_SNAPSHOTS&&this.env.QA_D1&&this.env.QA_SHARED_CATALOG){
+        snapshots.push({sku,quantity:qty,name:product.name,image:product.image,
+          unitMinor:product.price*100,lineMinor:qty*product.price*100});
+      }
     }
     const design=this.env.QA_STORE_DESIGN?await readStoreDesign(this.db):{};
     const {fee,freeFrom,coupon}=checkoutDesign(design);
     const code=(data.get('coupon_code')??'').trim().toUpperCase();
     if(code&&coupon?.code!==code) throw new Error('Invalid coupon');
     const shipping=subtotal>=freeFrom?0:fee;
-    if(code) subtotal-=Math.min(coupon.discount,Math.max(0,subtotal-1));
+    const discount=code?Math.min(coupon.discount,Math.max(0,subtotal-1)):0;
+    subtotal-=discount;
     const total = subtotal + shipping;
     if (units > 50 || Number(data.get('expected_total')) !== total) throw new Error('Invalid total');
-    return {revision:catalog.revision,quote:[JSON.stringify(Object.fromEntries([...quantities].sort())),subtotal,shipping,total]};
+    return {revision:catalog.revision,quote:[JSON.stringify(Object.fromEntries([...quantities].sort())),subtotal,shipping,total],snapshot:snapshots.length?{version:1,items:snapshots,discountMinor:discount*100}:null};
   }
 
   async verify(token) {
@@ -287,7 +293,7 @@ async function adminOrders(request, env) {
   const columns = ['order_number', 'request_id', 'created_at', 'items', 'subtotal', 'shipping', 'total',
     'customer_name', 'mobile', 'governorate', 'city', 'address', 'notes'];
   const records = results.slice(0, pageSize).map(row =>
-    [row.number, row.rid, row.created_at, ...JSON.parse(row.cart).slice(1), ...JSON.parse(row.delivery)]);
+    [row.number, row.rid, row.created_at, ...JSON.parse(row.cart).slice(1,5), ...JSON.parse(row.delivery)]);
   const next = results.length > pageSize ? results[pageSize - 1].seq : null;
   if (url.pathname.endsWith('.csv')) {
     const csvCell = value => {
