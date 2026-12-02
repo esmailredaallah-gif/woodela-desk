@@ -1,4 +1,4 @@
-name: WOODELA encrypted push checkpoint
+name: WOODELA encrypted push cutover checkpoint
 on:
   push:
     branches: [audit/push-cutover-checkpoint]
