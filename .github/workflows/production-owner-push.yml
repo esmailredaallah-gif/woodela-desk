@@ -1,0 +1,117 @@
+name: Release WOODELA owner push notifications
+on:
+  push:
+    branches: [release/woodela-production]
+    paths: [.github/workflows/production-owner-push.yml]
+permissions:
+  contents: read
+  statuses: write
+concurrency:
+  group: woodela-production-publish
+  cancel-in-progress: false
+jobs:
+  owner-push:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/release/woodela-production'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify push wire encoding and access controls in isolation
+        run: |
+          node scripts/test_owner_push.mjs
+          npm install --prefix "$RUNNER_TEMP/prod-tools" --no-audit --no-fund --no-save wrangler@4.169.1
+      - name: Deploy only the existing owner gateway and its push scheduler
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -eu
+          umask 077
+          stage='Checking existing production gateway and credentials'
+          state=failure
+          reader=woodela-owner-orders-reader
+          name=woodela-orders-production
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          worker="$api/workers/scripts/$reader"
+          cf() { curl -fsS --max-time 25 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$@"; }
+          report() {
+            local code=$?
+            rm -f "$RUNNER_TEMP/woodela-push-secrets.json"
+            if [ "$state" != success ] && [ -f "$RUNNER_TEMP/push-install-attempted" ]; then
+              if cf -X POST -H 'Content-Type: application/json' --data-binary @"$RUNNER_TEMP/push-rollback.json" "$worker/deployments" |
+                jq -e '.success' >/dev/null; then
+                echo 'Previous owner-gateway version restored.' >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo 'Owner-gateway rollback did not complete.' >> "$GITHUB_STEP_SUMMARY"
+              fi
+              cf -X PUT -H 'Content-Type: application/json' --data-binary @"$RUNNER_TEMP/push-schedules.json" "$worker/schedules" |
+                jq -e '.success' >/dev/null || echo 'Check the previous Cron Trigger configuration.' >> "$GITHUB_STEP_SUMMARY"
+            fi
+            gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA"               -f state="$state" -f context='release/owner-push' -f description="$stage"               -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+            exit "$code"
+          }
+          trap report EXIT
+          test -n "$CLOUDFLARE_API_TOKEN"
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[a-fA-F0-9]{32}$ ]]
+          db="$(cf "$api/d1/database?name=$name" | jq -er --arg name "$name" 'select(.success) | [.result[] | select(.name==$name)] | select(length==1) | .[0].uuid')"
+          [[ "$db" =~ ^[a-fA-F0-9-]{36}$ ]]
+          cf "$worker/settings" -o "$RUNNER_TEMP/push-settings.json"
+          jq -e --arg db "$db" '.success and any(.result.bindings[]; .type=="d1" and .name=="PRODUCTION_ORDERS" and .id==$db) and
+            any(.result.bindings[]; .name=="OWNER_READER_PUBLIC_KEY") and any(.result.bindings[]; .name=="WOODELA_CATALOG_ADMIN" and .text=="enabled")'             "$RUNNER_TEMP/push-settings.json" >/dev/null
+          cf "$worker/deployments" | jq -e             '.result.deployments[0].versions | select(length>=1 and (map(.percentage)|add)==100) | {strategy:"percentage",versions:.}'             > "$RUNNER_TEMP/push-rollback.json"
+          stage='Checking that the existing Cron Trigger configuration is compatible'
+          cf "$worker/schedules" | jq -e '.result.schedules | map({cron}) | select(all(.[]; .cron=="* * * * *"))' > "$RUNNER_TEMP/push-schedules.json"
+          stage='Recording recovery timestamp and applying additive push tables'
+          wrangler="$RUNNER_TEMP/prod-tools/node_modules/.bin/wrangler"
+          config=cloudflare/wrangler.owner-push.ci.toml
+          cat > "$config" <<TOML
+          name = "$reader"
+          main = "owner-orders-reader.mjs"
+          compatibility_date = "2026-11-25"
+          workers_dev = true
+          preview_urls = false
+          keep_vars = true
+          [[d1_databases]]
+          binding = "PRODUCTION_ORDERS"
+          database_name = "$name"
+          database_id = "$db"
+          migrations_dir = "d1-qa-migrations"
+          [vars]
+          WOODELA_CATALOG_ADMIN = "enabled"
+          WOODELA_PUSH_ENABLED = "enabled"
+          [triggers]
+          crons = ["* * * * *"]
+          TOML
+          "$wrangler" d1 time-travel info "$name" --config "$config" > "$RUNNER_TEMP/push-recovery-point"
+          grep -iq bookmark "$RUNNER_TEMP/push-recovery-point"
+          printf 'D1 recovery point obtained before adding push tables at %s UTC.\n' "$(date -u +'%F %T')" >> "$GITHUB_STEP_SUMMARY"
+          "$wrangler" d1 migrations apply "$name" --remote --config "$config"
+          credentials=()
+          if ! jq -e 'any(.result.bindings[]; .name=="WOODELA_PUSH_VAPID" and .type=="secret_text")' "$RUNNER_TEMP/push-settings.json" >/dev/null; then
+            node --input-type=module - <<'JS' > "$RUNNER_TEMP/woodela-push-secrets.json"
+            import {generateKeyPairSync} from 'node:crypto';
+            const {privateKey}=generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+            process.stdout.write(JSON.stringify({WOODELA_PUSH_VAPID:JSON.stringify(privateKey.export({format:'jwk'}))}));
+          JS
+            credentials=(--secrets-file "$RUNNER_TEMP/woodela-push-secrets.json")
+          fi
+          stage='Publishing the push sender without changing the storefront'
+          touch "$RUNNER_TEMP/push-install-attempted"
+          "$wrangler" deploy --config "$config" "${credentials[@]}"
+          stage='Verifying the scheduler and protected push endpoints'
+          cf "$worker/settings" | jq -e             '.success and any(.result.bindings[]; .name=="WOODELA_PUSH_VAPID" and .type=="secret_text") and
+              any(.result.bindings[]; .name=="OWNER_READER_PUBLIC_KEY")' >/dev/null
+          cf "$worker/schedules" | jq -e '.success and any(.result.schedules[]; .cron=="* * * * *")' >/dev/null
+          host="https://$reader.fluff-peanut.workers.dev"
+          for path in push-config latest catalog; do
+            test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$host/$path")" = 403
+          done
+          state=success
+          stage='Owner push sender scheduled; anonymous endpoints denied'

@@ -1,3 +1,4 @@
+import {dispatchOwnerPush,savePushSubscription,queuePushTest,vapidPublic} from './catalog-push.mjs';
 import {readSharedCatalog,updateSharedProduct,storeCatalogImage,readBoundedCatalogBody,catalogBodyDigest} from './shared-catalog.mjs';
 const TEST_ORDERS = new Set(['WD-261201-1001','WD-261201-1002','WD-261201-1003','WD-261201-1004']);
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Robots-Tag':'noindex'};
@@ -25,8 +26,26 @@ function orderFor(row) {
     name,mobile,governorate,city,address,notes,isTest:TEST_ORDERS.has(number)};
 }
 export default {
+  async scheduled(_controller,env) {
+    if(env.WOODELA_PUSH_ENABLED==='enabled'&&env.WOODELA_PUSH_VAPID)
+      await dispatchOwnerPush(env.PRODUCTION_ORDERS,JSON.parse(env.WOODELA_PUSH_VAPID),TEST_ORDERS);
+  },
   async fetch(request,env) {
     const url=new URL(request.url);
+    const pushPath=new Map([['/push-config','GET'],['/push-subscription','POST'],['/push-test','POST']]);
+    if(pushPath.has(url.pathname)) {
+      if(env.WOODELA_PUSH_ENABLED!=='enabled'||!env.WOODELA_PUSH_VAPID||request.method!==pushPath.get(url.pathname)||url.search)
+        return reply({},403);
+      try {
+        const body=request.method==='POST'?await readBoundedCatalogBody(request,3500):null;
+        if(!await authorized(request,url,env,body)) return reply({},403);
+        if(!body) return reply({publicKey:vapidPublic(JSON.parse(env.WOODELA_PUSH_VAPID))});
+        const input=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(body));
+        const db=env.PRODUCTION_ORDERS;
+        if(url.pathname==='/push-test') return await queuePushTest(db,input)?reply({ok:true},202):reply({},409);
+        return await savePushSubscription(db,input)?reply({ok:true}):reply({},409);
+      } catch(error) { return reply({},error instanceof TypeError||error instanceof SyntaxError||error.name==='DataError'?400:503); }
+    }
     const catalogPath=new Map([['/catalog','GET'],['/catalog-product','POST'],['/catalog-image','POST']]);
     if(catalogPath.has(url.pathname)) {
       if(env.WOODELA_CATALOG_ADMIN!=='enabled'||request.method!==catalogPath.get(url.pathname)||url.search) return reply({},403);
