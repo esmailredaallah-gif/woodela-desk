@@ -105,8 +105,19 @@ export function checkoutDesign(design={}){
 
 const paragraphs=text=>escape(text).split(/\n+/).map(line=>`<p>${line}</p>`).join('');
 const pageLinks=design=>(design.pages??[]).map(page=>`<a href="/pages/${page.slug}">${escape(page.title)}</a>`).join(' · ');
-const socialLinks=design=>Object.keys(socialHosts).filter(key=>design[key]).map(key=>
-  `<a href="${escape(design[key])}" rel="noopener noreferrer">${{facebook:'فيسبوك',instagram:'إنستغرام',tiktok:'تيك توك'}[key]}</a>`).join(' · ');
+function updateSocialLinks(html,design){
+  return html.replace(/<a\b[^>]*href="https:\/\/[^"]+"[^>]*>[\s\S]*?<\/a>/g,anchor=>{
+    const href=anchor.match(/href="([^"]+)"/)?.[1];
+    if(!href) return anchor;
+    const original=new URL(href);
+    const network=Object.keys(socialHosts).find(key=>socialHosts[key].includes(original.hostname));
+    if(!network||!design[network]) return anchor;
+    const replacement=new URL(design[network]);
+    const handle=replacement.pathname.split('/').filter(Boolean).at(-1);
+    return anchor.replace(/href="[^"]+"/,()=>`href="${escape(replacement.href)}"`)
+      .replace(/(<small\b[^>]*>)[^<]*(<\/small>)/,(_,start,end)=>start+escape(handle)+end);
+  });
+}
 function theme(design){
   const rules=[];
   if(design.accent) rules.push(`:root{--action:${design.accent};--action-focus:${design.accent};--action-dark:${design.accent}}.topnav{background:${design.accent}!important}`);
@@ -152,7 +163,21 @@ export function renderStoreDesign(html,design,{home=false}={}){
     if(!design.sections.includes('ideas')) html=html.replace('<section class="warm-life"','<section hidden class="warm-life"');
     if(!design.sections.includes('shipping')) html=html.replace(/<div class="offer" id="shipping">[\s\S]*?<\/div>/,match=>match.replace('<div ','<div hidden '));
   }
-  const links=[pageLinks(design),socialLinks(design)].filter(Boolean).join(' · ');
+  html=updateSocialLinks(html,design);
+  if(design.seoDescription||Object.keys(socialHosts).some(network=>design[network])){
+    html=html.replace(/(<script type="application\/ld\+json">)([^<]+)(<\/script>)/,(_,start,raw,end)=>{
+      const schema=JSON.parse(raw);
+      if(schema['@type']!=='Store') return start+raw+end;
+      if(design.seoDescription) schema.description=design.seoDescription;
+      schema.sameAs=schema.sameAs?.map(link=>{
+        const host=new URL(link).hostname;
+        const network=Object.keys(socialHosts).find(key=>socialHosts[key].includes(host));
+        return design[network]??link;
+      });
+      return start+JSON.stringify(schema).replaceAll('<','\\u003c')+end;
+    });
+  }
+  const links=pageLinks(design);
   if(design.shippingPolicy||links) html=html.replace('</footer>',()=>`
     ${design.shippingPolicy?`<section><h2>سياسة الشحن</h2>${paragraphs(design.shippingPolicy)}</section>`:''}
     ${links?`<nav aria-label="روابط المتجر">${links}</nav>`:''}</footer>`);
