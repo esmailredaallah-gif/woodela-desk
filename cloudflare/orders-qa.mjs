@@ -1,4 +1,5 @@
 import storefront from './worker.mjs';
+import {embeddedCatalog,readSharedCatalog,renderSharedCatalog} from './shared-catalog.mjs';
 import { googleTokenProvider } from './google-token.mjs';
 import { createQaSheets } from './sheets-qa.mjs';
 
@@ -39,7 +40,9 @@ export default {
         url.origin !== env.QA_ORIGIN || !checkoutReady(env) || !env.QA_TURNSTILE_SITE_KEY) {
       return response;
     }
-    const html = (await response.text())
+    let assetHtml=await response.text();
+    if(env.QA_SHARED_CATALOG) assetHtml=renderSharedCatalog(assetHtml,(await readSharedCatalog(env.QA_D1)).products);
+    const html = assetHtml
       .replace('const GOOGLE_SHEETS_WEBAPP_URL="";', 'const GOOGLE_SHEETS_WEBAPP_URL="/qa-orders";')
       .replace(/const LIVE_CHECKOUT_ENABLED=[^;]+;/, 'const LIVE_CHECKOUT_ENABLED=true;')
       .replace(/const configured=[^;]+;/, 'const configured=true;')
@@ -109,11 +112,23 @@ export class QaOrders {
     if (!ridPattern.test(rid)) return new Response(null, { status: 400, headers });
     let cart;
     let delivery;
+    let catalogRevision=null;
     try {
       delivery = this.delivery(data);
-      const quote = await this.quote(data);
       const fingerprint = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(delivery)));
       const hex = Array.from(new Uint8Array(fingerprint), byte => byte.toString(16).padStart(2, '0')).join('');
+      if (this.env.QA_SHARED_CATALOG) {
+        const prior=await this.find(rid);
+        if(prior?.done) {
+          const [savedHash,savedLines,,,savedTotal]=JSON.parse(prior.cart);
+          const lines=JSON.parse(data.get('items')).lines;
+          if(!Array.isArray(lines)||new Set(lines.map(line=>line.sku)).size!==lines.length) return this.reject();
+          const wanted=JSON.stringify(Object.fromEntries(lines.map(line=>[line.sku,line.qty]).sort()));
+          return new Response(null,{status:!data.get('website')&&savedHash===hex&&savedLines===wanted&&Number(data.get('expected_total'))===savedTotal?204:409,headers});
+        }
+      }
+      const {quote,revision}=await this.quote(data);
+      catalogRevision=revision;
       cart = JSON.stringify([hex, ...quote]);
     } catch {
       return this.reject();
@@ -135,14 +150,17 @@ export class QaOrders {
       if (this.db) {
         try {
           const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Africa/Cairo' }).format(new Date());
-          const [, saved] = await this.db.batch([
-            this.db.prepare(`INSERT INTO orders (rid, cart, delivery, order_day)
-              VALUES (?, ?, ?, ?) ON CONFLICT (rid) DO NOTHING`)
-              .bind(rid, cart, JSON.stringify(delivery), day.slice(2).replaceAll('-', '')),
-            this.orderStatement(rid),
-          ]);
+          const insertion=catalogRevision===null?
+            this.db.prepare(`INSERT INTO orders (rid,cart,delivery,order_day)
+              VALUES (?,?,?,?) ON CONFLICT(rid) DO NOTHING`)
+              .bind(rid,cart,JSON.stringify(delivery),day.slice(2).replaceAll('-','')):
+            this.db.prepare(`INSERT INTO orders (rid,cart,delivery,order_day,catalog_revision_at_checkout)
+              VALUES (?,?,?,?,?) ON CONFLICT(rid) DO NOTHING`)
+              .bind(rid,cart,JSON.stringify(delivery),day.slice(2).replaceAll('-',''),catalogRevision);
+          const [, saved] = await this.db.batch([insertion,this.orderStatement(rid)]);
           return new Response(null, { status: saved.results[0]?.cart === cart ? 204 : 409, headers });
-        } catch {
+        } catch (failure) {
+          if (/CATALOG_(REVISION|STOCK)_CONFLICT/.test(failure?.message||'')) return new Response(null,{status:409,headers});
           return new Response(null, { status: 503, headers });
         }
       }
@@ -198,9 +216,13 @@ export class QaOrders {
 
   async quote(data) {
     if (data.get('website')) throw new Error('Honeypot');
-    const asset = await this.env.ASSETS.fetch(new Request(this.env.QA_ORIGIN + '/index.html'));
-    const match = (await asset.text()).match(/const PRODUCTS=(\[[^\n]*?\]);/);
-    const prices = new Map(JSON.parse(match[1]).map(p => [p.id, p.price]));
+    let catalog;
+    if(this.env.QA_SHARED_CATALOG) catalog=await readSharedCatalog(this.db);
+    else {
+      const asset=await this.env.ASSETS.fetch(new Request(this.env.QA_ORIGIN+'/index.html'));
+      catalog={revision:null,products:embeddedCatalog(await asset.text())};
+    }
+    const prices=new Map(catalog.products.map(p=>[p.id,p]));
     const lines = JSON.parse(data.get('items')).lines;
     if (!Array.isArray(lines) || !lines.length || lines.length > prices.size) throw new Error('Invalid cart');
     const quantities = new Map();
@@ -210,14 +232,16 @@ export class QaOrders {
       if (!prices.has(sku) || quantities.has(sku) || !Number.isInteger(qty) || qty < 1 || qty > 25) {
         throw new Error('Invalid item');
       }
+      const product=prices.get(sku);
+      if(product.stock!=null&&qty>product.stock) throw new Error('Insufficient stock');
       quantities.set(sku, qty);
       units += qty;
-      subtotal += qty * prices.get(sku);
+      subtotal += qty * product.price;
     }
     const shipping = subtotal >= 1000 ? 0 : 60;
     const total = subtotal + shipping;
     if (units > 50 || Number(data.get('expected_total')) !== total) throw new Error('Invalid total');
-    return [JSON.stringify(Object.fromEntries([...quantities].sort())), subtotal, shipping, total];
+    return {revision:catalog.revision,quote:[JSON.stringify(Object.fromEntries([...quantities].sort())),subtotal,shipping,total]};
   }
 
   async verify(token) {
