@@ -41,6 +41,16 @@ export async function validateDesign(db,input) {
       throw new TypeError('Invalid social link');
     design[key]=url.href;
   }
+  for(const [key,max] of [['shippingFee',10000],['freeShippingFrom',1000000]]){
+    if(input[key]==null||input[key]==='') continue;
+    if(!Number.isSafeInteger(input[key])||input[key]<0||input[key]>max) throw new TypeError('Invalid shipping amount');
+    design[key]=input[key];
+  }
+  if(input.coupon!=null){
+    if(!/^[A-Z0-9-]{3,20}$/.test(input.coupon.code??'')||!Number.isSafeInteger(input.coupon.discount)||
+      input.coupon.discount<1||input.coupon.discount>10000) throw new TypeError('Invalid public coupon');
+    design.coupon={code:input.coupon.code,discount:input.coupon.discount};
+  }
   if(input.sections!=null){
     if(!Array.isArray(input.sections)||input.sections.length>2||new Set(input.sections).size!==input.sections.length||
       input.sections.some(section=>!['ideas','shipping'].includes(section))) throw new TypeError('Invalid sections');
@@ -89,6 +99,10 @@ export async function changeStoreDesign(db,action,input){
   return result.meta.changes===1;
 }
 
+export function checkoutDesign(design={}){
+  return {fee:design.shippingFee??60,freeFrom:design.freeShippingFrom??1000,coupon:design.coupon??null};
+}
+
 const paragraphs=text=>escape(text).split(/\n+/).map(line=>`<p>${line}</p>`).join('');
 const pageLinks=design=>(design.pages??[]).map(page=>`<a href="/pages/${page.slug}">${escape(page.title)}</a>`).join(' · ');
 const socialLinks=design=>Object.keys(socialHosts).filter(key=>design[key]).map(key=>
@@ -106,8 +120,23 @@ export function renderStoreDesign(html,design,{home=false}={}){
   html=html.replace('</head>',()=>theme(design)+'</head>');
   if(design.logo) html=html.replace(/(<a [^>]*class="brand"[^>]*>)WOODELA(<\/a>)/i,
     (_,start,end)=>start+`<img src="${design.logo}" alt="WOODELA" width="120" height="32" style="object-fit:contain">`+end);
+  const {fee,freeFrom,coupon}=checkoutDesign(design);
+  if(fee!==60||freeFrom!==1000) {
+    html=html.replace(/(الشحن[^<.]{0,70})(?:60)(?= جنيه)/g,(_m,start)=>start+fee)
+      .replace(/((?:الشحن[^<.]{0,110}|مجاني من |يبلغ ))1000(?= جنيه)/g,(_m,start)=>start+freeFrom);
+    html=html.replace(/(<div class="offer" id="shipping">)[\s\S]*?(<\/div>)/,(_,start,end)=>
+      start+`الدفع عند الاستلام · الشحن <strong>${fee} جنيه</strong> ومجاني من <strong>${freeFrom} جنيه</strong>`+end);
+  }
   if(!home) return html;
+  if(fee!==60||freeFrom!==1000||coupon) {
+    html=html.replace('const SHIPPING_FEE=60;',()=>`const SHIPPING_FEE=${fee};`)
+      .replace('const FREE_SHIPPING_FROM=1000;',()=>`const FREE_SHIPPING_FROM=${freeFrom};`)
+      .replace('const STORE_COUPON=null;',()=>`const STORE_COUPON=${JSON.stringify(coupon)};`);
+  }
   html=replaceTag(html,/(<title>)[^<]*(<\/title>)/,design.seoTitle);
+  html=replaceTag(html,/(<meta content=")[^"]*(" name="description"[^>]*>)/,design.seoDescription);
+  html=replaceTag(html,/(<meta content=")[^"]*(" property="og:title"[^>]*>)/,design.seoTitle);
+  html=replaceTag(html,/(<meta content=")[^"]*(" property="og:description"[^>]*>)/,design.seoDescription);
   html=replaceTag(html,/(<meta name="description" content=")[^"]*(")/,design.seoDescription);
   html=replaceTag(html,/(<meta property="og:title" content=")[^"]*(")/,design.seoTitle);
   html=replaceTag(html,/(<meta property="og:description" content=")[^"]*(")/,design.seoDescription);
@@ -120,7 +149,7 @@ export function renderStoreDesign(html,design,{home=false}={}){
     html=html.replace(/(<div class="offer" id="shipping">)/,(_,tag)=>`<aside class="offer" aria-label="إعلان المتجر">${image}${note}</aside>`+tag);
   }
   if(design.sections) {
-    if(!design.sections.includes('ideas')) html=html.replace(/<section class="warm-life"[\s\S]*?<\/section>/,'');
+    if(!design.sections.includes('ideas')) html=html.replace('<section class="warm-life"','<section hidden class="warm-life"');
     if(!design.sections.includes('shipping')) html=html.replace(/<div class="offer" id="shipping">[\s\S]*?<\/div>/,match=>match.replace('<div ','<div hidden '));
   }
   const links=[pageLinks(design),socialLinks(design)].filter(Boolean).join(' · ');
