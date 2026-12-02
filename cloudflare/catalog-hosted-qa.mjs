@@ -4,8 +4,8 @@ import reader,{authorized} from './owner-orders-reader.mjs';
 
 const origin='https://woodela-qa.fluff-peanut.workers.dev';
 const catalogStorefront=storefrontFor(null,origin);
-const temporaryPublicKey='MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAziJjrWJVpdrru6YHTOnYryRlTkWH9yqSAFDexV6R11ewbrpqYI1a/XGs2NqIWCrZEPPXJK+BCwpSZSt1NM2RoDsPPgKHoAmW0nNMbBFbBR89c2+s1jsjJtuT4oTgliG0ghXpvQ7F8yB/MHQwrAYVp0gYcajNZSv7yJm5UUbM9frLao8s57RYxaLYGgGjvfbO3+3d5+w0w3Jqb8ghHqBpsOoo4Vsqs2v7RYQ1FeFJo1eoZ/eC7eMSo8gOKz3Mu/rb5ZSk5cVSrG1VPIZrXUyLEiSUQ0krhnDv7l8asyRBjVBkJjIvPabvHyujlEUc1ke/csxd26XyKOAyiYHaZEL+LwIDAQAB';
-const temporaryKeyExpires=1796195924;
+const temporaryPublicKey='MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3hAxHM7e4LBSpMxtxd/PTOND46WUxhqsHtPXsXGnH8DLS341X9MIBhx13Re39mLrf4xbxTuB4gM6086wAOrSwFwzY2fOKTOrFqMbRzbGud40uaTGeq3D3gA8VKVfeJYMGcY43hgb2h3A2shUX8FyyJvD3+GCLd4PqaKGxyC9D+O0G0kAWoCLATGQA+8TWgxP7BWSfMt3iqWBBbl/ivmHhAOhML2IoNzsR/micJh+LXghDT0C7sTyOW377FyxXsbVrKNEc+QRG0bj9IofbMAm3SwKcGHYLaQ7pdvwL8WXC7b1dJuwQ6/l651LomcnowGbwVEjB667roMPaWCo1oZZBQIDAQAB';
+const temporaryKeyExpires=1796200766;
 
 
 export default {
@@ -29,17 +29,20 @@ export default {
         return Response.json({subtotal:quote[1],shipping:quote[2],total:quote[3]},{headers});
       } catch {return new Response(null,{status:422,headers});}
     }
-    if(['/catalog','/catalog-product','/catalog-image'].includes(url.pathname)) {
-      return reader.fetch(request,{
-        PRODUCTION_ORDERS:env.QA_D1,WOODELA_CATALOG_ADMIN:'enabled',
-        OWNER_READER_PUBLIC_KEY:key,
-      });
-    }
-    return catalogStorefront.fetch(request,{
-      ASSETS:env.ASSETS,PRODUCTION_ORDERS:env.QA_D1,WOODELA_SHARED_CATALOG:'enabled',
+    const storefrontEnv={
+      ASSETS:env.ASSETS,PRODUCTION_ORDERS:env.QA_D1,WOODELA_SHARED_CATALOG:'enabled',WOODELA_STORE_DESIGN:'enabled',
       PRODUCTION_TURNSTILE_SITE_KEY:env.QA_TURNSTILE_SITE_KEY,
       PRODUCTION_TURNSTILE_SECRET:env.QA_TURNSTILE_SECRET,
       PRODUCTION_ORDERS_ADMIN_TOKEN:env.QA_ORDERS_ADMIN_TOKEN,
-    });
+    };
+    if(/^\/design(?:-(?:save|publish|rollback|preview))?$/.test(url.pathname)||
+       ['/catalog','/catalog-product','/catalog-image'].includes(url.pathname)) {
+      return reader.fetch(request,{
+        PRODUCTION_ORDERS:env.QA_D1,WOODELA_CATALOG_ADMIN:'enabled',WOODELA_DESIGN_ADMIN:'enabled',
+        OWNER_READER_PUBLIC_KEY:key,DESIGN_PREVIEW_ORIGIN:origin,
+        DESIGN_PREVIEW_SOURCE:()=>catalogStorefront.fetch(new Request(origin+'/__design-base'),storefrontEnv),
+      });
+    }
+    return catalogStorefront.fetch(request,storefrontEnv);
   },
 };

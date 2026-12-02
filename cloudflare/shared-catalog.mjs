@@ -120,10 +120,10 @@ export function renderCatalogDetail(html,product) {
     .replace(/<a class="buy"[^>]*>[^<]*<\/a>/g,markup=>product.stock===0?'<span>نفد المخزون</span>':markup);
 }
 
-export async function readBoundedCatalogBody(request) {
+export async function readBoundedCatalogBody(request,limit=410000) {
   if(!request.body) throw new TypeError('Missing body');
   const reader=request.body.getReader();
-  const data=new Uint8Array(410000);
+  const data=new Uint8Array(limit);
   let size=0;
   try {
     while(true) {

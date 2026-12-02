@@ -1,5 +1,7 @@
 import orders from './orders-qa.mjs';
-import {catalogImage,managedImage,readSharedCatalog,renderCatalogDetail,renderCatalogCollection,renderCatalogSitemap} from './shared-catalog.mjs';
+import {catalogImage,managedImage,readSharedCatalog,renderSharedCatalog,renderCatalogDetail,renderCatalogCollection,renderCatalogSitemap} from './shared-catalog.mjs';
+
+import {readStoreDesign,renderStoreDesign,designPage,designSitemap} from './store-design.mjs';
 
 const official = 'https://woodela.com';
 const preview = 'https://woodela-production.fluff-peanut.workers.dev';
@@ -14,6 +16,22 @@ return {
         'User-agent: *\nAllow: /\nDisallow: /qa-admin/\nSitemap: https://woodela.com/sitemap.xml\n',
         { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
     }
+    const designEnabled=env.WOODELA_STORE_DESIGN==='enabled' && ['GET','HEAD'].includes(request.method);
+    if(designEnabled&&url.pathname==='/__design-base'&&request.method==='GET'){
+      const source=await env.ASSETS.fetch(new Request(url.origin+'/index.html'));
+      if(!source.ok) return new Response(null,{status:503});
+      let html=await source.text();
+      if(env.WOODELA_SHARED_CATALOG==='enabled') html=renderSharedCatalog(html,(await readSharedCatalog(env.PRODUCTION_ORDERS)).products);
+      return new Response(html,{headers:{'Content-Type':'text/plain; charset=utf-8','X-Content-Type-Options':'nosniff',
+        'X-Robots-Tag':'noindex, nofollow','Cache-Control':'no-store'}});
+    }
+    const customPage=/^\/pages\/([a-z0-9][a-z0-9-]{0,39})$/.exec(url.pathname);
+    if(designEnabled&&customPage){
+      const document=designPage(await readStoreDesign(env.PRODUCTION_ORDERS),customPage[1]);
+      return new Response(request.method==='HEAD'?null:document,{status:document?200:404,headers:{
+        'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store',
+        ...(url.origin===preview?{'X-Robots-Tag':'noindex, nofollow'}:{})}});
+    }
     if(env.WOODELA_SHARED_CATALOG==='enabled' && ['GET','HEAD'].includes(request.method)) {
       if(managedImage.test(url.pathname)) return catalogImage(env.PRODUCTION_ORDERS,url.pathname,request.method==='HEAD');
       const match=/^\/products\/([a-z0-9-]+)\.html$/.exec(url.pathname);
@@ -26,7 +44,11 @@ return {
         const raw=source.ok?await source.text():null;
         const item=match?products.find(product=>product.id===match[1]):null;
         if(match&&!item) return new Response(null,{status:404,headers:{'Cache-Control':'no-store'}});
-        const document=match?renderCatalogDetail(raw,item):sitemap?renderCatalogSitemap(raw,products):renderCatalogCollection(raw,products,category);
+        let document=match?renderCatalogDetail(raw,item):sitemap?renderCatalogSitemap(raw,products):renderCatalogCollection(raw,products,category);
+        if(designEnabled){
+          const design=await readStoreDesign(env.PRODUCTION_ORDERS);
+          document=sitemap?designSitemap(document,design):renderStoreDesign(document,design);
+        }
         return new Response(request.method==='HEAD'?null:document,{headers:{
           'Content-Type':(sitemap?'application/xml':'text/html')+'; charset=utf-8',
           'Cache-Control':'no-store',...(url.origin===preview?{'X-Robots-Tag':'noindex, nofollow'}:{})}});
@@ -45,6 +67,17 @@ return {
     const service = url.pathname === '/qa-orders' || url.pathname.startsWith('/qa-admin/');
     if (response.status === 404 && !service && ['GET','HEAD'].includes(request.method)) {
       response = await env.ASSETS.fetch(request);
+    }
+    if(designEnabled && url.pathname==='/' && request.method==='GET' && response.ok){
+      const design=await readStoreDesign(env.PRODUCTION_ORDERS);
+      if(Object.keys(design).length){
+        const body=renderStoreDesign(await response.text(),design,{home:true});
+        const headers=new Headers(response.headers);
+        headers.delete('Content-Length');
+        headers.delete('ETag');
+        headers.set('Cache-Control','no-store');
+        response=new Response(body,{status:response.status,headers});
+      }
     }
     if (url.origin === official && !service && response.ok) {
       const live = new Response(response.body, response);
