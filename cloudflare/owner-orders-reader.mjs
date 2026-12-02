@@ -1,3 +1,4 @@
+import {changeStoreDesign,readStoreDesign,previewDocument,storefront} from './store-design.mjs';
 import {dispatchOwnerPush,savePushSubscription,queuePushTest,pushTestStatus,vapidPublic} from './catalog-push.mjs';
 import {readSharedCatalog,updateSharedProduct,storeCatalogImage,readBoundedCatalogBody,catalogBodyDigest} from './shared-catalog.mjs';
 const TEST_ORDERS = new Set(['WD-261201-1001','WD-261201-1002','WD-261201-1003','WD-261201-1004']);
@@ -6,7 +7,7 @@ const reply=(data,status=200)=>Response.json(data,{status,headers});
 const bytes=value=>Uint8Array.from(atob(value),char=>char.charCodeAt(0));
 const encode=value=>new TextEncoder().encode(value);
 
-async function authorized(request,url,env,body) {
+export async function authorized(request,url,env,body) {
   const time=request.headers.get('X-Woodela-Time') ?? '';
   const signature=request.headers.get('X-Woodela-Signature') ?? '';
   if (!env.OWNER_READER_PUBLIC_KEY || !/^\d{10}$/.test(time) || Math.abs(Date.now()/1000-Number(time))>45 ||
@@ -32,6 +33,29 @@ export default {
   },
   async fetch(request,env) {
     const url=new URL(request.url);
+    const designPath=/^\/design(?:-(save|publish|rollback|preview))?$/.exec(url.pathname);
+    if(designPath) {
+      const operation=designPath[1];
+      if(env.WOODELA_DESIGN_ADMIN!=='enabled'||request.method!==(operation&&operation!=='preview'?'POST':'GET')||(operation!=='preview'&&url.search))
+        return reply({},403);
+      try {
+        const body=request.method==='POST'?await readBoundedCatalogBody(request,16000):null;
+        if(!await authorized(request,url,env,body)) return reply({},403);
+        const db=env.PRODUCTION_ORDERS;
+        if(!operation) return reply(await readStoreDesign(db,true));
+        if(operation==='preview'){
+          const {draft,revision}=await readStoreDesign(db,true);
+          if(String(revision)!==url.searchParams.get('version')) return reply({},409);
+          const origin=env.DESIGN_PREVIEW_ORIGIN==='https://woodela-qa.fluff-peanut.workers.dev'?env.DESIGN_PREVIEW_ORIGIN:storefront;
+          const html=env.DESIGN_PREVIEW_SOURCE?await env.DESIGN_PREVIEW_SOURCE():
+            await fetch(origin+'/__design-base',{redirect:'manual',signal:AbortSignal.timeout(5000)});
+          if(!html.ok) return reply({},503);
+          return reply({html:previewDocument(await html.text(),draft,origin)});
+        }
+        const input=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(body));
+        return await changeStoreDesign(db,operation,input)?reply({ok:true}):reply({},409);
+      } catch(error) {return reply({},error instanceof TypeError||error instanceof SyntaxError?400:503);}
+    }
     const pushPath=new Map([['/push-config','GET'],['/push-subscription','POST'],['/push-test','POST'],['/push-status','POST']]);
     if(pushPath.has(url.pathname)) {
       if(env.WOODELA_PUSH_ENABLED!=='enabled'||!env.WOODELA_PUSH_VAPID||request.method!==pushPath.get(url.pathname)||url.search)
