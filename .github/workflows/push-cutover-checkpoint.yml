@@ -1,0 +1,60 @@
+name: WOODELA encrypted push checkpoint
+on:
+  push:
+    branches: [audit/push-cutover-checkpoint]
+    paths: [.github/workflows/push-cutover-checkpoint.yml]
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Read and encrypt the existing production notification state
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/push-checkpoint.XXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          name=woodela-orders-production
+          reader=woodela-owner-orders-reader
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          cf() { curl -fsS --max-time 25 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$@"; }
+          db="$(cf "$api/d1/database?name=$name" | jq -er --arg name "$name" 'select(.success) | [.result[] | select(.name==$name)] | select(length==1) | .[0].uuid')"
+          [[ "$db" =~ ^[a-fA-F0-9-]{36}$ ]]
+          cf "$api/workers/scripts/$reader/settings" |
+            jq -e --arg db "$db" '.success and any(.result.bindings[]; .type=="d1" and .name=="PRODUCTION_ORDERS" and .id==$db)' >/dev/null
+          cf "$api/workers/scripts/$reader/deployments" |
+            jq -e '.result.deployments[0].versions | select(length>=1 and (map(.percentage)|add)==100)' > "$work/versions.json"
+          cf "$api/workers/scripts/$reader/schedules" | jq -e '.result.schedules|map({cron})' > "$work/cron.json"
+          npm install --prefix "$RUNNER_TEMP/prod-tools" --no-audit --no-fund --no-save wrangler@4.169.1
+          sed "s/00000000-0000-0000-0000-000000000000/$db/" cloudflare/wrangler.orders-production.toml > cloudflare/wrangler.backup.ci.toml
+          wrangler="$RUNNER_TEMP/prod-tools/node_modules/.bin/wrangler"
+          "$wrangler" d1 time-travel info "$name" --config cloudflare/wrangler.backup.ci.toml > "$work/bookmark.txt"
+          grep -iq bookmark "$work/bookmark.txt"
+          query='SELECT json_object('"'subscriptions'"',json(coalesce((SELECT json_group_array(json_object('"'endpoint'"',endpoint,'"'subscription'"',subscription,'"'subscribed_after'"',subscribed_after,'"'test_requested'"',test_requested,'"'test_pending'"',test_pending,'"'test_result'"',test_result,'"'test_http'"',test_http)) FROM owner_push_devices),'"'[]'"')),'"'deliveries'"',json(coalesce((SELECT json_group_array(json_object('"'endpoint'"',endpoint,'"'seq'"',seq)) FROM owner_push_delivery),'"'[]'"')),'"'newest'"',(SELECT coalesce(max(seq),0) FROM orders)) AS snapshot'
+          jq -cn --arg sql "$query" '{sql:$sql}' |
+            cf -H 'Content-Type: application/json' --data-binary @- "$api/d1/database/$db/query" |
+            jq -er 'select(.success and .result[0].success) | .result[0].results[0].snapshot' > "$work/state.json"
+          jq -e '(.subscriptions|type)=="array" and (.deliveries|type)=="array" and (.newest|type)=="number"' "$work/state.json" >/dev/null
+          mkdir -p "$RUNNER_TEMP/encrypted-push"
+          jq -n --slurpfile state "$work/state.json" --slurpfile versions "$work/versions.json" --slurpfile cron "$work/cron.json" --rawfile bookmark "$work/bookmark.txt"             '{captured_at:(now|todate),state:$state[0],versions:$versions[0],cron:$cron[0],bookmark:$bookmark}' |
+            openssl cms -encrypt -binary -outform DER -aes-256-gcm -out "$RUNNER_TEMP/encrypted-push/WOODELA-push-checkpoint.cms" .github/woodela-backup-recipient.pem
+          (cd "$RUNNER_TEMP/encrypted-push" && sha256sum WOODELA-push-checkpoint.cms > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WOODELA-encrypted-push-checkpoint
+          path: ${{ runner.temp }}/encrypted-push
+          retention-days: 1
+          if-no-files-found: error
