@@ -1,0 +1,51 @@
+name: WOODELA production catalog preflight
+on:
+  push:
+    branches: [release/woodela-production]
+    paths: [.github/workflows/production-catalog-preflight.yml]
+permissions:
+  contents: read
+  statuses: write
+concurrency:
+  group: woodela-production-publish
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/release/woodela-production'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify existing production scope without modifying Cloudflare
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          CF_ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          stage='Checking existing production token and account configuration'
+          result=failure
+          report() {
+            gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+              -f state="$result" -f context='release/catalog-preflight' -f description="$stage" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+          }
+          trap report EXIT
+          test -n "$CF_TOKEN"
+          [[ "$CF_ACCOUNT" =~ ^[a-fA-F0-9]{32}$ ]]
+          api="https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT"
+          cf() { curl -fsS --max-time 20 -H "Authorization: Bearer $CF_TOKEN" "$@"; }
+          stage='Verifying production D1 read access and QA separation'
+          db="$(cf "$api/d1/database?name=woodela-orders-production" | jq -er 'select(.success) | [.result[] | select(.name == "woodela-orders-production")] | select(length==1) | .[0].uuid')"
+          qa="$(cf "$api/d1/database?name=woodela-orders-d1-qa" | jq -er 'select(.success) | [.result[] | select(.name == "woodela-orders-d1-qa")] | select(length==1) | .[0].uuid')"
+          [[ "$db" =~ ^[a-fA-F0-9-]{36}$ ]]
+          test "$db" != "$qa"
+          stage='Verifying Workers settings access and the existing production D1 bindings'
+          for worker in woodela-production woodela-owner-orders-reader; do
+            cf "$api/workers/scripts/$worker/settings" |
+              jq -e --arg db "$db" '.success and any(.result.bindings[]; .type=="d1" and .name=="PRODUCTION_ORDERS" and .id==$db)' >/dev/null
+          done
+          stage='Verifying the owner reader signing key is configured'
+          cf "$api/workers/scripts/woodela-owner-orders-reader/settings" |
+            jq -e '.success and any(.result.bindings[]; .name=="OWNER_READER_PUBLIC_KEY" and (.type=="plain_text" or .type=="secret_text"))' >/dev/null
+          result=success
+          stage='Production and QA D1 bindings are separate and owner reader is configured'
