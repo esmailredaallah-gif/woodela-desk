@@ -1,0 +1,137 @@
+name: Release WOODELA unified production catalog
+on:
+  push:
+    branches: [release/woodela-production]
+    paths: [.github/workflows/production-catalog-rollout.yml]
+permissions:
+  contents: read
+  statuses: write
+concurrency:
+  group: woodela-production-publish
+  cancel-in-progress: false
+jobs:
+  rollout:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/release/woodela-production'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build release from the tested source
+        run: |
+          python3 -m pip install Pillow==13.0.0
+          python3 scripts/build_cloudflare.py
+          node scripts/test_catalog_management.mjs
+          npm install --prefix "$RUNNER_TEMP/prod-tools" --no-audit --no-fund --no-save wrangler@4.169.1
+      - name: Record recovery point and release the catalog
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -eu
+          umask 077
+          stage='Checking existing production credentials'
+          result=failure
+          storefront=woodela-production
+          reader=woodela-owner-orders-reader
+          name=woodela-orders-production
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          cf() { curl -fsS --max-time 25 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$@"; }
+          rollback() {
+            local worker="$1" reply
+            test -s "$RUNNER_TEMP/$worker.changed" || return 0
+            reply="$(cf -X POST -H 'Content-Type: application/json' --data-binary @"$RUNNER_TEMP/$worker.rollback.json"               "$api/workers/scripts/$worker/deployments")"
+            jq -e '.success' <<< "$reply" >/dev/null
+          }
+          report() {
+            local exit_code=$?
+            if [ "$result" != success ]; then
+              if rollback "$reader" && rollback "$storefront"; then
+                if [ -e "$RUNNER_TEMP/$reader.changed" ] || [ -e "$RUNNER_TEMP/$storefront.changed" ]; then
+                  echo 'Previous Worker versions restored. Additive D1 changes retained.' >> "$GITHUB_STEP_SUMMARY"
+                fi
+              else
+                echo 'At least one Worker rollback failed and needs verification.' >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+            gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA"               -f state="$result" -f context='release/catalog-rollout' -f description="$stage"               -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+            exit "$exit_code"
+          }
+          trap report EXIT
+          test -n "$CLOUDFLARE_API_TOKEN"
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[a-fA-F0-9]{32}$ ]]
+          stage='Checking exact production bindings and rollback versions'
+          db="$(cf "$api/d1/database?name=$name" | jq -er --arg name "$name" 'select(.success) | [.result[] | select(.name==$name)] | select(length==1) | .[0].uuid')"
+          [[ "$db" =~ ^[a-fA-F0-9-]{36}$ ]]
+          for worker in "$storefront" "$reader"; do
+            cf "$api/workers/scripts/$worker/settings" | jq -e --arg db "$db"               '.success and any(.result.bindings[]; .type=="d1" and .name=="PRODUCTION_ORDERS" and .id==$db)' >/dev/null
+            cf "$api/workers/scripts/$worker/deployments" | jq -e               '.result.deployments[0].versions | select(length>=1 and (map(.percentage)|add)==100) | {strategy:"percentage",versions:.}'               > "$RUNNER_TEMP/$worker.rollback.json"
+            jq -r --arg worker "$worker" '"Rollback " + $worker + ": " + ([.versions[].version_id]|join(", "))'               "$RUNNER_TEMP/$worker.rollback.json" >> "$GITHUB_STEP_SUMMARY"
+          done
+          stage='Comparing all eleven live SKUs, prices and images with the migration'
+          curl -fsS --max-time 20 https://woodela.com/ -o "$RUNNER_TEMP/production-before.html"
+          node scripts/seed_shared_catalog.mjs "$RUNNER_TEMP/production-before.html" > "$RUNNER_TEMP/current-seed.sql"
+          cmp "$RUNNER_TEMP/current-seed.sql" cloudflare/d1-qa-migrations/0003_seed_shared_catalog.sql
+          stage='Recording the pre-migration D1 recovery checkpoint'
+          wrangler="$RUNNER_TEMP/prod-tools/node_modules/.bin/wrangler"
+          config=cloudflare/wrangler.orders-production.ci.toml
+          reader_config=cloudflare/wrangler.owner-orders-reader.ci.toml
+          sed "s/00000000-0000-0000-0000-000000000000/$db/" cloudflare/wrangler.orders-production.toml > "$config"
+          cat >> "$config" <<'TOML'
+
+          [vars]
+          WOODELA_SHARED_CATALOG = "enabled"
+          TOML
+          cat > "$reader_config" <<TOML
+          name = "$reader"
+          main = "owner-orders-reader.mjs"
+          compatibility_date = "2026-11-25"
+          workers_dev = true
+          preview_urls = false
+          keep_vars = true
+          [[d1_databases]]
+          binding = "PRODUCTION_ORDERS"
+          database_name = "$name"
+          database_id = "$db"
+          [vars]
+          WOODELA_CATALOG_ADMIN = "enabled"
+          TOML
+          "$wrangler" d1 time-travel info "$name" --config "$config" > "$RUNNER_TEMP/catalog-recovery-point"
+          grep -iq bookmark "$RUNNER_TEMP/catalog-recovery-point"
+          printf 'D1 recovery point obtained before the catalog migration at %s UTC.\n' "$(date -u +'%F %T')" >> "$GITHUB_STEP_SUMMARY"
+          stage='Applying additive catalog schema and exact product seed'
+          "$wrangler" d1 migrations apply "$name" --remote --config "$config"
+          stage='Publishing the storefront with the shared catalog'
+          echo attempted > "$RUNNER_TEMP/$storefront.changed"
+          "$wrangler" deploy --config "$config"
+          stage='Checking the original catalog and indexing on the official host'
+          curl -fsS --max-time 20 https://woodela.com/ -o "$RUNNER_TEMP/production-after.html"
+          node --input-type=module - "$RUNNER_TEMP/production-before.html" "$RUNNER_TEMP/production-after.html" <<'JS'
+          import {readFileSync} from 'node:fs';
+          import assert from 'node:assert/strict';
+          import {embeddedCatalog} from './cloudflare/shared-catalog.mjs';
+          const [before,after]=process.argv.slice(2).map(path=>readFileSync(path,'utf8'));
+          assert.deepEqual(embeddedCatalog(after).map(({id,price,image})=>({id,price,image})),
+            embeddedCatalog(before).map(({id,price,image})=>({id,price,image})));
+          assert.ok(embeddedCatalog(after).every(p=>p.stock===null));
+          assert.ok(after.includes('const GOOGLE_SHEETS_WEBAPP_URL="/qa-orders";'));
+          JS
+          curl -fsS --max-time 20 -D "$RUNNER_TEMP/detail-headers" https://woodela.com/products/metal-duo.html -o "$RUNNER_TEMP/detail"
+          ! grep -iq '^x-robots-tag:.*noindex' "$RUNNER_TEMP/detail-headers"
+          grep -Fq 'rel="canonical" href="https://woodela.com/products/metal-duo.html"' "$RUNNER_TEMP/detail"
+          stage='Publishing the existing signed owner gateway with gated catalog operations'
+          echo attempted > "$RUNNER_TEMP/$reader.changed"
+          "$wrangler" deploy --config "$reader_config"
+          cf "$api/workers/scripts/$reader/settings" | jq -e             '.success and any(.result.bindings[]; .name=="OWNER_READER_PUBLIC_KEY" and (.type=="plain_text" or .type=="secret_text"))' >/dev/null
+          host="https://$reader.fluff-peanut.workers.dev"
+          for path in latest catalog; do
+            test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$host/$path")" = 403
+          done
+          result=success
+          stage='Catalog live with unchanged products and owner gateway access checks'
