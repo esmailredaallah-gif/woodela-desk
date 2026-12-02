@@ -15,6 +15,7 @@ export default {
     const internal = {
       ASSETS: env.ASSETS,
       QA_D1: env.PRODUCTION_ORDERS,
+      QA_SHARED_CATALOG: env.WOODELA_SHARED_CATALOG==='enabled',
       QA_ORIGIN: url.origin,
       QA_TURNSTILE_SITE_KEY: env.PRODUCTION_TURNSTILE_SITE_KEY,
       QA_TURNSTILE_SECRET: env.PRODUCTION_TURNSTILE_SECRET,
