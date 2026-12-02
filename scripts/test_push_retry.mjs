@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {dispatchWithRetry,retryDelay} from '../cloudflare/push-retry.mjs';
-import {pushRequest} from '../cloudflare/catalog-push.mjs';
+import {pushRequest,dispatchOwnerPush} from '../cloudflare/catalog-push.mjs';
 const sqlite=new DatabaseSync(':memory:');
-for(const f of ['0001_orders.sql','0004_owner_push.sql','0008_owner_push_retry.sql'])
+for(const f of ['0001_orders.sql','0004_owner_push.sql','0008_owner_push_retry.sql','0009_owner_push_attempts.sql'])
  sqlite.exec(readFileSync('cloudflare/d1-qa-migrations/'+f,'utf8'));
 const q=(sql,args=[])=>({bind:(...args)=>q(sql,args),run:async()=>sqlite.prepare(sql).run(...args),
  all:async()=>({results:sqlite.prepare(sql).all(...args)}),first:async()=>sqlite.prepare(sql).get(...args)});
@@ -51,4 +51,7 @@ const requests=await Promise.all([first,first,{...first,order:'WD-261202-1005'}]
 const topics=requests.map(r=>r.headers.get('Topic'));
 assert.match(topics[0],/^[A-Za-z0-9_-]{1,32}$/);
 assert.equal(topics[0],topics[1]);assert.notEqual(topics[0],topics[2]);
+sqlite.exec("INSERT INTO owner_push_devices(endpoint,subscription,subscribed_after) VALUES('older-unseen','{}',0)");
+await dispatchOwnerPush(db,vapid,new Set(),()=>{throw Error('older order sent');},{retry:true,retryAfterSeq:4});
+assert.equal(sqlite.prepare("SELECT count(*) AS n FROM owner_push_delivery WHERE endpoint='older-unseen'").get().n,0);
 console.log('PASS isolated push: concurrent lease, network retry, Retry-After, accepted terminal state, permanent errors, legacy/test exclusion, stable Topic.');

@@ -28,9 +28,12 @@ function orderFor(row) {
 }
 export default {
   async scheduled(_controller,env) {
-    if(env.WOODELA_PUSH_ENABLED==='enabled'&&env.WOODELA_PUSH_VAPID)
-      await dispatchOwnerPush(env.PRODUCTION_ORDERS,JSON.parse(env.WOODELA_PUSH_VAPID),TEST_ORDERS,fetch,
-        {retry:env.WOODELA_PUSH_RETRY==='enabled'});
+    if(env.WOODELA_PUSH_PAUSED==='enabled'||env.WOODELA_PUSH_ENABLED!=='enabled'||!env.WOODELA_PUSH_VAPID) return;
+    const retry=env.WOODELA_PUSH_RETRY==='enabled';
+    const cutoff=env.WOODELA_PUSH_RETRY_AFTER_SEQ;
+    if(retry&&(!/^\d{1,15}$/.test(cutoff??'')||!Number.isSafeInteger(Number(cutoff)))) return;
+    await dispatchOwnerPush(env.PRODUCTION_ORDERS,JSON.parse(env.WOODELA_PUSH_VAPID),TEST_ORDERS,fetch,
+      {retry,retryAfterSeq:retry?Number(cutoff):0});
   },
   async fetch(request,env) {
     const url=new URL(request.url);

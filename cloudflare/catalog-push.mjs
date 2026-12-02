@@ -88,7 +88,7 @@ export async function pushTestStatus(db,input) {
   if(!row) return {stage:'missing'};
   return {stage:row.test_pending?'queued':row.test_result??(row.test_requested?'unrecorded':'ready'),http:row.test_http};
 }
-export async function dispatchOwnerPush(db,vapid,testOrders,send=fetch,{retry=false}={}) {
+export async function dispatchOwnerPush(db,vapid,testOrders,send=fetch,{retry=false,retryAfterSeq=0}={}) {
   const {results:devices}=await db.prepare('SELECT endpoint,subscription,subscribed_after,test_pending,test_requested FROM owner_push_devices').all();
   const transmit=async(device,payload)=>{
     let request;
@@ -110,7 +110,7 @@ export async function dispatchOwnerPush(db,vapid,testOrders,send=fetch,{retry=fa
       }
     }
     if(retry) {
-      const expired=await dispatchWithRetry(db,device,row=>'WD-'+row.order_day+'-'+(1000+row.seq),testOrders,payload=>transmit(device,payload));
+      const expired=await dispatchWithRetry(db,{...device,subscribed_after:Math.max(device.subscribed_after,retryAfterSeq)},row=>'WD-'+row.order_day+'-'+(1000+row.seq),testOrders,payload=>transmit(device,payload));
       if(expired) await db.prepare('DELETE FROM owner_push_devices WHERE endpoint=?').bind(device.endpoint).run();
       continue;
     }
