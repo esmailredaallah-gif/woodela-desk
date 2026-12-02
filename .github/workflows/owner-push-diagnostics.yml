@@ -1,0 +1,25 @@
+name: Diagnose owner push delivery
+on:
+  push:
+    branches: [release/woodela-production]
+    paths: [.github/workflows/owner-push-diagnostics.yml]
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check anonymous delivery counters without reading subscriptions
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          CF_ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          api="https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT"
+          cf() { curl -fsS --max-time 20 -H "Authorization: Bearer $CF_TOKEN" "$@"; }
+          db="$(cf "$api/d1/database?name=woodela-orders-production" | jq -er '[.result[] | select(.name=="woodela-orders-production")] | select(length==1) | .[0].uuid')"
+          sql='SELECT count(*) AS saved, count(CASE WHEN test_pending=1 THEN 1 END) AS pending, count(CASE WHEN test_pending=0 AND test_requested>0 THEN 1 END) AS claimed, coalesce(max(test_requested),0) AS last_test FROM owner_push_devices'
+          result="$(jq -cn --arg sql "$sql" '{sql:$sql}' | cf -H 'Content-Type: application/json' --data-binary @- "$api/d1/database/$db/query" | jq -er '.result[0].results[0] | "saved=\(.saved), pending=\(.pending), claimed=\(.claimed), last=\(.last_test)"')"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=success -f context=diagnostic/owner-push -f description="$result" >/dev/null
