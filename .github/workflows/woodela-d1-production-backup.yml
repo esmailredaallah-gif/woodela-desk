@@ -1,0 +1,43 @@
+name: WOODELA D1 production backup
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [preflight, export]
+        default: preflight
+      approval:
+        description: For export only, type EXPORT WOODELA PRODUCTION
+        type: string
+        required: false
+      window_start:
+        description: 'For export only, approved 30-minute window start in UTC (YYYY-MM-DDTHH:MM:SSZ)'
+        type: string
+        required: false
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/woodela-d1-production-backup.yml
+permissions:
+  contents: read
+concurrency:
+  group: woodela-d1-production-backup
+  cancel-in-progress: false
+jobs:
+  backup:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify access or run the explicitly approved backup
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          CF_ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          MODE: ${{ inputs.mode || 'preflight' }}
+          APPROVAL: ${{ inputs.approval }}
+          WINDOW_START: ${{ inputs.window_start }}
+          PRIVATE_PUT: ${{ inputs.mode == 'export' && secrets.WOODELA_BACKUP_PRIVATE_PUT_URL || '' }}
+        run: python3 .github/qa/woodela-production-backup.py
