@@ -18,6 +18,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/woodela-d1-production-backup.yml
+      - .github/qa/woodela-production-backup.py
 permissions:
   contents: read
 concurrency:

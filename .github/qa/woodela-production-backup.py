@@ -10,6 +10,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -80,22 +81,24 @@ def run():
         api_db = "/d1/database/" + db
 
         def health():
-            with send("https://woodela.com/") as rs:
-                if rs.status != 200:
-                    raise ValueError()
             query = cf(api_db + "/query", {"sql": "SELECT coalesce(max(seq),0) AS newest FROM orders"})
             if query[0].get("success") is not True or type(query[0]["results"][0]["newest"]) is not int:
                 raise ValueError()
 
-        stage = "read-only bookmark and order health"
+        stage = "read-only Time Travel bookmark"
         bookmark = cf(api_db + "/time_travel/bookmark")["bookmark"]
         if not isinstance(bookmark, str) or not bookmark:
             raise ValueError()
+        stage = "read-only production order health"
         health()
         print("PASS: production binding, current Time Travel bookmark and order-table read.", flush=True)
         if mode == "preflight":
             return
 
+        stage = "storefront health"
+        with send("https://woodela.com/", headers={"User-Agent": "curl/8.0"}) as response:
+            if response.status != 200:
+                raise ValueError()
         stage = "approved start time"
         now = dt.datetime.now(dt.timezone.utc)
         if not start <= now < start + dt.timedelta(minutes=5):
@@ -169,6 +172,8 @@ def run():
             if not healthy:
                 stage = "post-export health verification"
                 raise ValueError()
+    except urllib.error.HTTPError as failure:
+        raise SystemExit(f"Backup stopped at: {stage} (HTTP {failure.code})") from None
     except Exception:
         raise SystemExit("Backup stopped at: " + stage) from None
 
