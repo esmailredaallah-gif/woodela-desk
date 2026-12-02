@@ -62,25 +62,36 @@ export async function savePushSubscription(db,input) {
 }
 export async function queuePushTest(db,input) {
   const {endpoint}=chromeSubscription(input);
-  const queued=await db.prepare(`UPDATE owner_push_devices SET test_requested=unixepoch(),test_pending=1
+  const queued=await db.prepare(`UPDATE owner_push_devices SET test_requested=unixepoch(),test_pending=1,test_result=NULL,test_http=NULL
     WHERE endpoint=? AND test_requested<unixepoch()-120`).bind(endpoint).run();
   return queued.meta.changes===1;
+}
+export async function pushTestStatus(db,input) {
+  const {endpoint}=chromeSubscription(input);
+  const row=await db.prepare('SELECT test_pending,test_requested,test_result,test_http FROM owner_push_devices WHERE endpoint=?').bind(endpoint).first();
+  if(!row) return {stage:'missing'};
+  return {stage:row.test_pending?'queued':row.test_result??(row.test_requested?'unrecorded':'ready'),http:row.test_http};
 }
 export async function dispatchOwnerPush(db,vapid,testOrders,send=fetch) {
   const {results:devices}=await db.prepare('SELECT endpoint,subscription,subscribed_after,test_pending,test_requested FROM owner_push_devices').all();
   const transmit=async(device,payload)=>{
-    let response;
-    try { response=await send(await pushRequest(JSON.parse(device.subscription),payload,vapid)); }
-    catch {return;}
-    if(response.status===404||response.status===410)
-      await db.prepare('DELETE FROM owner_push_devices WHERE endpoint=?').bind(device.endpoint).run();
-    return response.ok;
+    let request;
+    try { request=await pushRequest(JSON.parse(device.subscription),payload,vapid); }
+    catch {return {stage:'encoding'};}
+    try {
+      const response=await send(request);
+      return {stage:response.ok?'accepted':'rejected',http:response.status};
+    } catch {return {stage:'transport'};}
   };
   for(const device of devices) {
     if(device.test_pending&&device.test_requested<=Date.now()/1000-12) {
       const claim=await db.prepare('UPDATE owner_push_devices SET test_pending=0 WHERE endpoint=? AND test_requested=? AND test_pending=1')
         .bind(device.endpoint,device.test_requested).run();
-      if(claim.meta.changes) await transmit(device,{kind:'owner-push-test',id:device.test_requested});
+      if(claim.meta.changes) {
+        const result=await transmit(device,{kind:'owner-push-test',id:device.test_requested});
+        await db.prepare('UPDATE owner_push_devices SET test_result=?,test_http=? WHERE endpoint=? AND test_requested=?')
+          .bind(result.stage,result.http??null,device.endpoint,device.test_requested).run();
+      }
     }
     const {results:orders}=await db.prepare(`SELECT o.seq,o.order_day FROM orders o WHERE o.seq>?
       AND NOT EXISTS(SELECT 1 FROM owner_push_delivery d WHERE d.endpoint=? AND d.seq=o.seq)
@@ -89,7 +100,11 @@ export async function dispatchOwnerPush(db,vapid,testOrders,send=fetch) {
       const order='WD-'+row.order_day+'-'+(1000+row.seq);
       const claim=await db.prepare('INSERT OR IGNORE INTO owner_push_delivery(endpoint,seq) VALUES(?,?)')
         .bind(device.endpoint,row.seq).run();
-      if(claim.meta.changes&&!testOrders.has(order)) await transmit(device,{kind:'owner-order',order});
+      if(claim.meta.changes&&!testOrders.has(order)) {
+        const result=await transmit(device,{kind:'owner-order',order});
+        if(result.http===404||result.http===410)
+          await db.prepare('DELETE FROM owner_push_devices WHERE endpoint=? AND test_result IS NULL').bind(device.endpoint).run();
+      }
     }
   }
 }

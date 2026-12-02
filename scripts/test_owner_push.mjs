@@ -7,7 +7,7 @@ import {dispatchOwnerPush,vapidPublic} from '../cloudflare/catalog-push.mjs';
 import {catalogBodyDigest} from '../cloudflare/shared-catalog.mjs';
 
 const sqlite=new DatabaseSync(':memory:');
-for(const file of ['0001_orders.sql','0004_owner_push.sql']) sqlite.exec(readFileSync('cloudflare/d1-qa-migrations/'+file,'utf8'));
+for(const file of ['0001_orders.sql','0004_owner_push.sql','0005_push_diagnostics.sql']) sqlite.exec(readFileSync('cloudflare/d1-qa-migrations/'+file,'utf8'));
 const prepare=(sql,args=[])=>({
   bind:(...values)=>prepare(sql,values),
   first:async()=>sqlite.prepare(sql).get(...args),
@@ -75,6 +75,7 @@ const fakePush=async request=>{
 const ignored=new Set(['WD-261201-1001']);
 await Promise.all([dispatchOwnerPush(db,vapid,ignored,fakePush),dispatchOwnerPush(db,vapid,ignored,fakePush)]);
 await dispatchOwnerPush(db,vapid,ignored,fakePush);
+assert.deepEqual(await (await send('/push-status',device)).json(),{stage:'accepted',http:201});
 assert.deepEqual(payloads.map(p=>p.kind).sort(),['owner-order','owner-push-test']);
 assert.equal(payloads.find(p=>p.kind==='owner-order').order,'WD-261202-1002');
 assert.equal(sqlite.prepare('SELECT count(*) AS n FROM orders').get().n,2);

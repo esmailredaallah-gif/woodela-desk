@@ -114,4 +114,15 @@ jobs:
             test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$host/$path")" = 403
           done
           state=success
-          stage='Owner push sender scheduled; anonymous endpoints denied'
+          stage='Push diagnostics deployed; owner endpoints protected'
+          query() {
+            jq -cn --arg sql "$1" '{sql:$sql}' | cf -H 'Content-Type: application/json' --data-binary @- "$api/d1/database/$db/query"
+          }
+          # Re-run only the last unrecorded test. The original row identifies the same device.
+          query 'UPDATE owner_push_devices SET test_pending=1 WHERE test_requested=1796193824 AND test_pending=0 AND test_result IS NULL AND (SELECT count(*) FROM owner_push_devices WHERE test_requested=1796193824)=1' >/dev/null
+          for try in {1..12}; do
+            result="$(query 'SELECT test_pending,test_result,test_http FROM owner_push_devices WHERE test_requested=1796193824' |
+              jq -r '.result[0].results[0] | if .==null then "no matching test" elif .test_pending==1 then "queued" else (.test_result // "claimed without result")+" HTTP "+((.test_http // 0)|tostring) end')"
+            stage="Replayed owner test: $result"
+            case "$result" in queued|"claimed without result HTTP 0") sleep 10;; *) break;; esac
+          done
