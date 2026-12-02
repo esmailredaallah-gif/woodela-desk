@@ -52,7 +52,7 @@ jobs:
             "$endpoint?name=$name" -o "$RUNNER_TEMP/qa-d1.json"
           count="$(jq -er --arg name "$name" 'select(.success) | [.result[] | select(.name == $name)] | length' "$RUNNER_TEMP/qa-d1.json")"
           test "$count" = 1
-          database="$(jq -er --arg name "$name" 'select(.success) | .result | select(.name == $name) | .uuid' "$RUNNER_TEMP/qa-d1.json")"
+          database="$(jq -er --arg name "$name" 'select(.success) | .result[] | select(.name == $name) | .uuid' "$RUNNER_TEMP/qa-d1.json")"
           [[ "$database" =~ ^[a-fA-F0-9-]{36}$ ]]
           config=cloudflare/wrangler.orders-d1-hosted.ci.toml
           sed -e 's/^name = "woodela-d1-qa-local"$/name = "woodela-qa"/' \
