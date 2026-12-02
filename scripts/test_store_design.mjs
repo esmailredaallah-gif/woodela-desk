@@ -74,6 +74,7 @@ try {
   assert.ok(live.includes('<section hidden class="warm-life"'));
   assert.deepEqual(embeddedCatalog(live),catalog);
   assert.match(live,/const SHIPPING_FEE=75;.*const FREE_SHIPPING_FROM=800;/s);
+  assert.ok(!live.includes('https://www.facebook.com/woodelahome/')&&live.includes('https://www.facebook.com/woodela'));
   assert.match(live,/<meta content="وصف بحث تجريبي" name="description"/);
   assert.equal((await quote(catalog[0].price+75-20,'wood20')).quote[2],75);
   await assert.rejects(quote(catalog[0].price+75-20,'wrong'),/Invalid coupon/);
