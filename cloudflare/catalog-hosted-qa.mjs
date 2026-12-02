@@ -1,3 +1,4 @@
+import {previewDocument} from './store-design.mjs';
 import orders,{QaOrders} from './orders-qa.mjs';
 import {storefrontFor} from './orders-production.mjs';
 import reader,{authorized} from './owner-orders-reader.mjs';
@@ -35,6 +36,16 @@ export default {
       PRODUCTION_TURNSTILE_SECRET:env.QA_TURNSTILE_SECRET,
       PRODUCTION_ORDERS_ADMIN_TOKEN:env.QA_ORDERS_ADMIN_TOKEN,
     };
+    if(url.pathname==='/__design-demo'&&request.method==='GET'){
+      const source=await catalogStorefront.fetch(new Request(origin+'/__design-base'),storefrontEnv);
+      if(!source.ok) return source;
+      const example={headline:'اختيارات خشبية لبيتك من WOODELA',intro:'مثال لمعاينة العنوان والألوان قبل النشر.',
+        banner:'معاينة تجريبية · التسوق من الموقع الرسمي',accent:'#634333',background:'#fff8ed',
+        shippingPolicy:'يمكن عرض سياسة الشحن أسفل صفحة المتجر.'};
+      return new Response(previewDocument(await source.text(),example,origin),{headers:{
+        'Content-Type':'text/html; charset=utf-8','X-Robots-Tag':'noindex, nofollow','Cache-Control':'no-store',
+        'Content-Security-Policy':"default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self'; font-src 'self'; form-action 'none'; base-uri 'self'; frame-ancestors 'none'"}});
+    }
     if(/^\/design(?:-(?:save|publish|rollback|preview))?$/.test(url.pathname)||
        ['/catalog','/catalog-product','/catalog-image'].includes(url.pathname)) {
       return reader.fetch(request,{
