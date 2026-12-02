@@ -9,16 +9,20 @@ approval phrase shown in the UI, and enters the approved UTC start. The export j
 only start within the first five minutes and never on a re-run. The export and download
 stop after five minutes. D1 cancellation is provider-managed once polling stops.
 
-Before export, configure WOODELA_BACKUP_PRIVATE_PUT_URL as an Actions repository secret.
-Use a short-lived signed HTTPS PUT URL for one new .cms object in a private bucket
-that the owner already controls, with no public access. The signed upload must permit
-Content-Type application/octet-stream. Create a fresh unique URL for every backup.
-Do not put the URL in an issue, workflow input or chat. Use no paid destination unless
-separately approved. Verify owner download rights before approving a production run.
-Only the encrypted CMS is sent, without redirects. No GitHub backup artifacts are used.
+One-time storage setup:
+1. Create and initialize the private repository `esmailredaallah-gif/woodela-backups`
+   with a README. Do not add collaborators or change it to public.
+2. Create a fine-grained GitHub token for only that repository with Contents
+   read/write. Give it an expiry and renew it before expiration.
+3. Save the token as the Actions repository secret `WOODELA_BACKUP_GITHUB_TOKEN`
+   in `woodela-desk`. Never put it in workflow inputs, commits, issues or chat.
+4. Run preflight. It checks the destination's private visibility and write
+   access. The export refuses a public destination and checks again before upload
+   and publication. Only the encrypted CMS is stored in private Releases.
+   Do not make this repository public: changing visibility can expose old backups.
 
-After upload, download the CMS through the private storage account. Compare its SHA-256
-with the run summary. In a protected temporary local directory, use the existing
+After upload, open Releases in the private repository and download the CMS.
+Compare its SHA-256 with the run summary. In a protected temporary local directory, use the existing
 WOODELA certificate and corresponding offline private key:
 
 ```bash

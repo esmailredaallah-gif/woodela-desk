@@ -16,6 +16,7 @@ import urllib.request
 
 DATABASE = "woodela-orders-production"
 READER = "woodela-owner-orders-reader"
+VAULT = "esmailredaallah-gif/woodela-backups"
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -29,6 +30,53 @@ OPENER = urllib.request.build_opener(NoRedirect())
 def send(url, method="GET", headers=None, data=None, timeout=12):
     request = urllib.request.Request(url, method=method, headers=headers or {}, data=data)
     return OPENER.open(request, timeout=timeout)
+
+
+class PrivateVault:
+    def __init__(self, token):
+        self.headers = {"Authorization": "Bearer " + token,
+                        "Accept": "application/vnd.github+json",
+                        "X-GitHub-Api-Version": "2022-11-28"}
+        self.api = "https://api.github.com/repos/" + VAULT
+
+    def call(self, path="", method="GET", body=None):
+        headers = dict(self.headers)
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(body).encode()
+        with send(self.api + path, method, headers, body) as response:
+            return json.load(response)
+
+    def verify(self):
+        repo = self.call()
+        if (repo.get("full_name") != VAULT or repo.get("visibility") != "private"
+                or repo.get("private") is not True or repo.get("archived") is not False
+                or repo.get("permissions", {}).get("push") is not True):
+            raise ValueError()
+
+    def store(self, archive, digest, tag):
+        self.verify()
+        asset_size = archive.stat().st_size
+        if not 0 < asset_size < 2 * 1024**3:
+            raise ValueError()
+        release = self.call("/releases", "POST", {"tag_name": tag, "name": tag,
+                            "body": "Encrypted WOODELA production D1 backup. SHA-256: " + digest,
+                            "draft": True})
+        release_id = release["id"]
+        if type(release_id) is not int or release.get("draft") is not True:
+            raise ValueError()
+        url = "https://uploads.github.com/repos/" + VAULT + "/releases/" + str(release_id) + "/assets?name=" + tag + ".cms"
+        headers = dict(self.headers, **{"Content-Type": "application/octet-stream",
+                                       "Content-Length": str(asset_size)})
+        with archive.open("rb") as package, send(url, "POST", headers, package, 90) as response:
+            asset = json.load(response)
+        if (asset.get("state") != "uploaded" or asset.get("size") != asset_size
+                or asset.get("digest") != "sha256:" + digest):
+            raise ValueError()
+        self.verify()
+        published = self.call("/releases/" + str(release_id), "PATCH", {"draft": False})
+        if published.get("draft") is not False:
+            raise ValueError()
 
 
 def export_timeout(_signal, _frame):
@@ -53,6 +101,8 @@ def run():
                 raise ValueError()
             return result["result"]
 
+        vault_token = os.environ.get("BACKUP_TOKEN", "")
+        vault = PrivateVault(vault_token) if vault_token else None
         if mode == "export":
             stage = "owner approval and private destination"
             if (os.environ.get("GITHUB_EVENT_NAME"), os.environ.get("GITHUB_ACTOR"),
@@ -62,10 +112,9 @@ def run():
             ):
                 raise ValueError()
             start = dt.datetime.strptime(os.environ.get("WINDOW_START", ""), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
-            destination = os.environ.get("PRIVATE_PUT", "")
-            url = urllib.parse.urlsplit(destination)
-            if url.scheme != "https" or not url.hostname or not url.query or url.username or url.password or url.fragment:
+            if not vault:
                 raise ValueError()
+            vault.verify()
             cert = Path(".github/woodela-backup-recipient.pem").resolve()
             subprocess.run(["openssl", "x509", "-in", cert, "-checkend", "0", "-noout"],
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -93,6 +142,12 @@ def run():
         health()
         print("PASS: production binding, current Time Travel bookmark and order-table read.", flush=True)
         if mode == "preflight":
+            if vault:
+                stage = "private GitHub backup repository"
+                vault.verify()
+                print("PASS: private backup repository access and write scope visible.", flush=True)
+            else:
+                print("Private storage is not configured; export stays blocked.", flush=True)
             return
 
         stage = "storefront health"
@@ -163,12 +218,9 @@ def run():
                             "-in", bundle, "-out", encrypted, cert],
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             digest = hashlib.file_digest(encrypted.open("rb"), "sha256").hexdigest()
-            with encrypted.open("rb") as package, send(destination, "PUT", {
-                "Content-Type": "application/octet-stream", "Content-Length": str(encrypted.stat().st_size)
-            }, package, 60) as response:
-                if not 200 <= response.status < 300:
-                    raise ValueError()
-            print("PASS: encrypted backup accepted by configured private endpoint. SHA-256: " + digest, flush=True)
+            tag = "d1-" + now.strftime("%Y%m%dT%H%M%SZ") + "-" + os.environ["GITHUB_RUN_ID"]
+            vault.store(encrypted, digest, tag)
+            print("PASS: encrypted backup verified in private storage. SHA-256: " + digest, flush=True)
             if not healthy:
                 stage = "post-export health verification"
                 raise ValueError()

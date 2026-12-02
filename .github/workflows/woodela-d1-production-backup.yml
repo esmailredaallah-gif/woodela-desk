@@ -40,5 +40,5 @@ jobs:
           MODE: ${{ inputs.mode || 'preflight' }}
           APPROVAL: ${{ inputs.approval }}
           WINDOW_START: ${{ inputs.window_start }}
-          PRIVATE_PUT: ${{ inputs.mode == 'export' && secrets.WOODELA_BACKUP_PRIVATE_PUT_URL || '' }}
+          BACKUP_TOKEN: ${{ secrets.WOODELA_BACKUP_GITHUB_TOKEN }}
         run: python3 .github/qa/woodela-production-backup.py
