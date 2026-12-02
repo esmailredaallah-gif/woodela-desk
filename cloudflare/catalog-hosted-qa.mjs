@@ -23,8 +23,8 @@ export default {
       try {
         const data=new URLSearchParams({items:JSON.stringify({lines:[{
           sku:url.searchParams.get('sku'),qty:Number(url.searchParams.get('qty')),
-        }]}),expected_total:url.searchParams.get('total')??''});
-        const checkout=new QaOrders(null,{QA_SHARED_CATALOG:true,QA_D1:env.QA_D1});
+        }]}),expected_total:url.searchParams.get('total')??'',coupon_code:url.searchParams.get('coupon')??''});
+        const checkout=new QaOrders(null,{QA_SHARED_CATALOG:true,QA_STORE_DESIGN:true,QA_D1:env.QA_D1});
         const {quote}=await checkout.quote(data);
         return Response.json({subtotal:quote[1],shipping:quote[2],total:quote[3]},{headers});
       } catch {return new Response(null,{status:422,headers});}
