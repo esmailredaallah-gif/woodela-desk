@@ -84,19 +84,18 @@ export async function changeStoreDesign(db,action,input){
   let request;
   if(action==='save'){
     const design=await validateDesign(db,input.design);
-    request=db.prepare('UPDATE store_design SET draft=?,revision=revision+1 WHERE singleton=1 AND revision=?')
+    request=db.prepare('UPDATE store_design SET draft=?,revision=revision+1 WHERE singleton=1 AND revision=? RETURNING revision')
       .bind(JSON.stringify(design),revision);
   } else if(action==='publish'){
-    request=db.prepare('UPDATE store_design SET published=draft,release=release+1,revision=revision+1 WHERE singleton=1 AND revision=?')
+    request=db.prepare('UPDATE store_design SET published=draft,release=release+1,revision=revision+1 WHERE singleton=1 AND revision=? RETURNING revision')
       .bind(revision);
   } else if(action==='rollback'){
     if(!Number.isSafeInteger(input.release)||input.release<0) throw new TypeError('Invalid release');
     request=db.prepare(`UPDATE store_design SET published=(SELECT document FROM store_design_history WHERE release=?),
        release=release+1,revision=revision+1 WHERE singleton=1 AND revision=?
-       AND EXISTS(SELECT 1 FROM store_design_history WHERE release=?)`).bind(input.release,revision,input.release);
+       AND EXISTS(SELECT 1 FROM store_design_history WHERE release=?) RETURNING revision`).bind(input.release,revision,input.release);
   } else throw new TypeError('Invalid change');
-  const result=await request.run();
-  return result.meta.changes===1;
+  return (await request.first())!=null;
 }
 
 export function checkoutDesign(design={}){
