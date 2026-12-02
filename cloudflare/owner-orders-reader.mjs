@@ -5,7 +5,7 @@ const reply=(data,status=200)=>Response.json(data,{status,headers});
 const bytes=value=>Uint8Array.from(atob(value),char=>char.charCodeAt(0));
 const encode=value=>new TextEncoder().encode(value);
 
-async function authorized(request,url,env,body) {
+export async function authorized(request,url,env,body) {
   const time=request.headers.get('X-Woodela-Time') ?? '';
   const signature=request.headers.get('X-Woodela-Signature') ?? '';
   if (!env.OWNER_READER_PUBLIC_KEY || !/^\d{10}$/.test(time) || Math.abs(Date.now()/1000-Number(time))>45 ||
