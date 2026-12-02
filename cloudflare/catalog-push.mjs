@@ -22,30 +22,44 @@ export function chromeSubscription(input) {
   return {endpoint,keys:{p256dh:keys.p256dh,auth:keys.auth}};
 }
 export async function pushRequest(subscription,payload,vapid) {
-  const {endpoint,keys}=chromeSubscription(subscription);
-  const client=bytes(keys.p256dh);
-  const receiver=await crypto.subtle.importKey('raw',client,{name:'ECDH',namedCurve:'P-256'},false,[]);
-  const sender=await crypto.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},true,['deriveBits']);
-  const publicKey=new Uint8Array(await crypto.subtle.exportKey('raw',sender.publicKey));
-  const shared=new Uint8Array(await crypto.subtle.deriveBits({name:'ECDH',public:receiver},sender.privateKey,256));
-  const inputKey=await hkdf(bytes(keys.auth),shared,join(utf8.encode('WebPush: info\0'),client,publicKey),32);
-  const salt=crypto.getRandomValues(new Uint8Array(16));
-  const contentKey=await hkdf(salt,inputKey,utf8.encode('Content-Encoding: aes128gcm\0'),16);
-  const nonce=await hkdf(salt,inputKey,utf8.encode('Content-Encoding: nonce\0'),12);
-  const encryptionKey=await crypto.subtle.importKey('raw',contentKey,'AES-GCM',false,['encrypt']);
-  const ciphertext=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce},encryptionKey,
-    join(utf8.encode(JSON.stringify(payload)),new Uint8Array([2]))));
-  const tokenHeader=base64(utf8.encode(JSON.stringify({typ:'JWT',alg:'ES256'})));
-  const tokenBody=base64(utf8.encode(JSON.stringify({aud:new URL(endpoint).origin,
-    exp:Math.floor(Date.now()/1000)+3600,sub:'mailto:ops@woodela.com'})));
-  const input=tokenHeader+'.'+tokenBody;
-  const signingKey=await crypto.subtle.importKey('jwk',vapid,{name:'ECDSA',namedCurve:'P-256'},false,['sign']);
-  const signature=base64(new Uint8Array(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},signingKey,utf8.encode(input))));
-  const authorization='vapid t='+input+'.'+signature+', k='+vapidPublic(vapid);
-  return new Request(endpoint,{method:'POST',redirect:'error',headers:{
-    Authorization:authorization,'Content-Encoding':'aes128gcm','Content-Type':'application/octet-stream',
-    TTL:'600',Urgency:'high',
-  },body:join(salt,new Uint8Array([0,0,16,0,65]),publicKey,ciphertext)});
+  let stage='subscription';
+  try {
+    const {endpoint,keys}=chromeSubscription(subscription);
+    const client=bytes(keys.p256dh);
+    stage='client';
+    const receiver=await crypto.subtle.importKey('raw',client,{name:'ECDH',namedCurve:'P-256'},false,[]);
+    stage='sender';
+    const sender=await crypto.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},true,['deriveBits']);
+    const publicKey=new Uint8Array(await crypto.subtle.exportKey('raw',sender.publicKey));
+    stage='ecdh';
+    const shared=new Uint8Array(await crypto.subtle.deriveBits({name:'ECDH',public:receiver},sender.privateKey,256));
+    stage='hkdf';
+    const inputKey=await hkdf(bytes(keys.auth),shared,join(utf8.encode('WebPush: info\0'),client,publicKey),32);
+    const salt=crypto.getRandomValues(new Uint8Array(16));
+    const contentKey=await hkdf(salt,inputKey,utf8.encode('Content-Encoding: aes128gcm\0'),16);
+    const nonce=await hkdf(salt,inputKey,utf8.encode('Content-Encoding: nonce\0'),12);
+    stage='aes';
+    const encryptionKey=await crypto.subtle.importKey('raw',contentKey,'AES-GCM',false,['encrypt']);
+    const ciphertext=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce},encryptionKey,
+      join(utf8.encode(JSON.stringify(payload)),new Uint8Array([2]))));
+    const tokenHeader=base64(utf8.encode(JSON.stringify({typ:'JWT',alg:'ES256'})));
+    const tokenBody=base64(utf8.encode(JSON.stringify({aud:new URL(endpoint).origin,
+      exp:Math.floor(Date.now()/1000)+3600,sub:'mailto:ops@woodela.com'})));
+    const input=tokenHeader+'.'+tokenBody;
+    stage='vapid-key';
+    const signingKey=await crypto.subtle.importKey('jwk',vapid,{name:'ECDSA',namedCurve:'P-256'},false,['sign']);
+    stage='vapid-sign';
+    const signature=base64(new Uint8Array(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},signingKey,utf8.encode(input))));
+    const authorization='vapid t='+input+'.'+signature+', k='+vapidPublic(vapid);
+    stage='request';
+    return new Request(endpoint,{method:'POST',redirect:'error',headers:{
+      Authorization:authorization,'Content-Encoding':'aes128gcm','Content-Type':'application/octet-stream',
+      TTL:'600',Urgency:'high',
+    },body:join(salt,new Uint8Array([0,0,16,0,65]),publicKey,ciphertext)});
+  } catch(error) {
+    const kind=['DataError','OperationError','NotSupportedError','TypeError','InvalidAccessError'].includes(error?.name)?error.name:'Error';
+    throw new Error('encoding-'+stage+'-'+kind);
+  }
 }
 export function vapidPublic(vapid) {
   return base64(join(new Uint8Array([4]),bytes(vapid.x),bytes(vapid.y)));
@@ -77,7 +91,7 @@ export async function dispatchOwnerPush(db,vapid,testOrders,send=fetch) {
   const transmit=async(device,payload)=>{
     let request;
     try { request=await pushRequest(JSON.parse(device.subscription),payload,vapid); }
-    catch {return {stage:'encoding'};}
+    catch(error) {return {stage:/^encoding-[a-z-]+-[A-Za-z]+$/.test(error?.message)?error.message:'encoding'};}
     try {
       const response=await send(request);
       return {stage:response.ok?'accepted':'rejected',http:response.status};
