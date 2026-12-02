@@ -1,0 +1,149 @@
+name: Release WOODELA owner design editor infrastructure
+on:
+  push:
+    branches: [release/woodela-production]
+    paths: [.github/workflows/production-store-design.yml]
+permissions:
+  contents: read
+  statuses: write
+concurrency:
+  group: woodela-production-publish
+  cancel-in-progress: false
+jobs:
+  rollout:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/release/woodela-production'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build and check the QA-verified release
+        run: |
+          node scripts/test_store_design.mjs
+          python3 -m pip install Pillow==13.0.0
+          python3 scripts/build_cloudflare.py
+          npm install --prefix "$RUNNER_TEMP/prod-tools" --no-audit --no-fund --no-save wrangler@4.169.1
+      - name: Snapshot and release without publishing a design
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -eu
+          umask 077
+          result=failure
+          stage='Checking production credentials and active Worker bindings'
+          storefront=woodela-production
+          reader=woodela-owner-orders-reader
+          name=woodela-orders-production
+          public=https://woodela.com
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          backup="$RUNNER_TEMP/public-storefront-before-design"
+          cf() { curl -fsS --max-time 25 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$@"; }
+          rollback() {
+            local worker="$1"
+            test -f "$RUNNER_TEMP/$worker.changed" || return 0
+            cf -X POST -H 'Content-Type: application/json' --data-binary @"$RUNNER_TEMP/$worker.rollback.json"               "$api/workers/scripts/$worker/deployments" | jq -e '.success' >/dev/null
+          }
+          report() {
+            local code=$?
+            if [ "$result" != success ]; then
+              local restored=yes
+              rollback "$reader" || restored=no
+              rollback "$storefront" || restored=no
+              echo "Previous Worker versions restored if changed: $restored. No D1 restore performed." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA"               -f state="$result" -f context='release/store-design' -f description="$stage"               -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+            exit "$code"
+          }
+          trap report EXIT
+          test -n "$CLOUDFLARE_API_TOKEN"
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[a-fA-F0-9]{32}$ ]]
+          db="$(cf "$api/d1/database?name=$name" | jq -er --arg name "$name" 'select(.success) | [.result[] | select(.name==$name)] | select(length==1) | .[0].uuid')"
+          [[ "$db" =~ ^[a-fA-F0-9-]{36}$ ]]
+          for worker in "$storefront" "$reader"; do
+            cf "$api/workers/scripts/$worker/settings" | jq -e --arg db "$db"               '.success and any(.result.bindings[]; .type=="d1" and .name=="PRODUCTION_ORDERS" and .id==$db)' >/dev/null
+            cf "$api/workers/scripts/$worker/deployments" | jq -e               '.result.deployments[0].versions | select(length>=1 and (map(.percentage)|add)==100) | {strategy:"percentage",versions:.}'               > "$RUNNER_TEMP/$worker.rollback.json"
+            jq -r --arg worker "$worker" '"Rollback " + $worker + ": " + ([.versions[].version_id]|join(", "))'               "$RUNNER_TEMP/$worker.rollback.json" >> "$GITHUB_STEP_SUMMARY"
+          done
+          reader_config=cloudflare/wrangler.owner-design.ci.toml
+          config=cloudflare/wrangler.store-design.ci.toml
+          cf "$api/workers/scripts/$reader/schedules" | jq -ec '.result.schedules|map(.cron)|select(.==["* * * * *"])' > "$RUNNER_TEMP/crons"
+          stage='Backing up public storefront content and obtaining the production D1 recovery point'
+          mkdir -p "$backup/products"
+          curl -fsS --max-time 20 "$public/" -o "$backup/index.html"
+          for page in sitemap.xml robots.txt wooden-trays.html wooden-snack-boxes.html; do
+            curl -fsS --max-time 20 "$public/$page" -o "$backup/$page"
+          done
+          for path in products/*.html; do
+            curl -fsS --max-time 20 "$public/$path" -o "$backup/$path"
+          done
+          ( cd "$backup"; sha256sum index.html sitemap.xml robots.txt wooden-*.html products/*.html > SHA256SUMS )
+          sed "s/00000000-0000-0000-0000-000000000000/$db/" cloudflare/wrangler.orders-production.toml > "$config"
+          cat >> "$config" <<'TOML'
+
+          [vars]
+          WOODELA_SHARED_CATALOG = "enabled"
+          WOODELA_STORE_DESIGN = "enabled"
+          TOML
+          cat > "$reader_config" <<TOML
+          name = "$reader"
+          main = "owner-orders-reader.mjs"
+          compatibility_date = "2026-11-25"
+          workers_dev = true
+          preview_urls = false
+          keep_vars = true
+          [[d1_databases]]
+          binding = "PRODUCTION_ORDERS"
+          database_name = "$name"
+          database_id = "$db"
+          [vars]
+          WOODELA_CATALOG_ADMIN = "enabled"
+          WOODELA_PUSH_ENABLED = "enabled"
+          WOODELA_DESIGN_ADMIN = "enabled"
+          [triggers]
+          crons = $(cat "$RUNNER_TEMP/crons")
+          TOML
+          wrangler="$RUNNER_TEMP/prod-tools/node_modules/.bin/wrangler"
+          "$wrangler" d1 time-travel info "$name" --config "$config" > "$RUNNER_TEMP/design-bookmark"
+          grep -iq bookmark "$RUNNER_TEMP/design-bookmark"
+          date -u +'%Y-%m-%dT%H:%M:%SZ' > "$backup/recovery-time-utc.txt"
+          echo "D1 pre-migration Time Travel point obtained at $(cat "$backup/recovery-time-utc.txt")." >> "$GITHUB_STEP_SUMMARY"
+          stage='Applying additive design schema with the original design as release zero'
+          "$wrangler" d1 migrations apply "$name" --remote --config "$config"
+          body='{"sql":"SELECT release, draft, published FROM store_design WHERE singleton=1"}'
+          cf -H 'Content-Type: application/json' --data-binary "$body" "$api/d1/database/$db/query" |
+            jq -e '.success and (.result[0].results == [{"release":0,"draft":"{}","published":"{}"}])' >/dev/null
+          stage='Deploying storefront and checking unchanged public content and indexing'
+          touch "$RUNNER_TEMP/$storefront.changed"
+          "$wrangler" deploy --config "$config"
+          curl -fsS --max-time 20 -D "$RUNNER_TEMP/home.headers" "$public/" -o "$RUNNER_TEMP/home.after"
+          ! grep -iq '^x-robots-tag:.*noindex' "$RUNNER_TEMP/home.headers"
+          node scripts/check_store_design_release.mjs "$backup/index.html" "$RUNNER_TEMP/home.after"
+          for path in sitemap.xml robots.txt wooden-trays.html wooden-snack-boxes.html products/*.html; do
+            curl -fsS --max-time 20 "$public/$path" -o "$RUNNER_TEMP/page.after"
+            cmp -s "$backup/$path" "$RUNNER_TEMP/page.after" || { echo "Unexpected content change: $path"; exit 1; }
+          done
+          stage='Deploying signed owner gateway and checking protected endpoints and existing Push'
+          touch "$RUNNER_TEMP/$reader.changed"
+          "$wrangler" deploy --config "$reader_config"
+          cf "$api/workers/scripts/$reader/settings" | jq -e             '.success and any(.result.bindings[]; .name=="OWNER_READER_PUBLIC_KEY") and any(.result.bindings[]; .name=="WOODELA_PUSH_VAPID" and .type=="secret_text")' >/dev/null
+          cf "$api/workers/scripts/$reader/schedules" | jq -ec '.result.schedules|map(.cron)' | cmp - "$RUNNER_TEMP/crons"
+          host="https://$reader.fluff-peanut.workers.dev"
+          for path in latest catalog design 'design-preview?version=0' push-config; do
+            test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$host/$path")" = 403
+          done
+          test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$public/pages/design-release-check")" = 404
+          result=success
+          stage='Design infrastructure released; public content unchanged and owner routes protected'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: public-storefront-before-design
+          path: ${{ runner.temp }}/public-storefront-before-design
+          retention-days: 30

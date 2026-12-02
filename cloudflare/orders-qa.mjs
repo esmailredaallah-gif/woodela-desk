@@ -1,3 +1,4 @@
+import {readStoreDesign,checkoutDesign} from './store-design.mjs';
 import storefront from './worker.mjs';
 import {embeddedCatalog,readSharedCatalog,renderSharedCatalog} from './shared-catalog.mjs';
 import { googleTokenProvider } from './google-token.mjs';
@@ -238,7 +239,12 @@ export class QaOrders {
       units += qty;
       subtotal += qty * product.price;
     }
-    const shipping = subtotal >= 1000 ? 0 : 60;
+    const design=this.env.QA_STORE_DESIGN?await readStoreDesign(this.db):{};
+    const {fee,freeFrom,coupon}=checkoutDesign(design);
+    const code=(data.get('coupon_code')??'').trim().toUpperCase();
+    if(code&&coupon?.code!==code) throw new Error('Invalid coupon');
+    const shipping=subtotal>=freeFrom?0:fee;
+    if(code) subtotal-=Math.min(coupon.discount,Math.max(0,subtotal-1));
     const total = subtotal + shipping;
     if (units > 50 || Number(data.get('expected_total')) !== total) throw new Error('Invalid total');
     return {revision:catalog.revision,quote:[JSON.stringify(Object.fromEntries([...quantities].sort())),subtotal,shipping,total]};
