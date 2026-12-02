@@ -1,0 +1,34 @@
+name: WOODELA D1 backup drill (QA only)
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/woodela-d1-backup-qa.yml
+      - .github/qa/d1-backup-drill.sh
+permissions:
+  contents: read
+concurrency:
+  group: woodela-d1-backup-qa-drill
+  cancel-in-progress: false
+jobs:
+  qa-drill:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && (github.ref == 'refs/heads/main' || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/d1-backup-button'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 3898b8c908d0f9762c6984124f4fc583a5db6972
+          path: qa-source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install the known QA Wrangler version
+        run: npm install --prefix "$RUNNER_TEMP/d1-tools" --no-audit --no-fund --no-save wrangler@4.169.1
+      - name: Export, encrypt and verify an isolated synthetic D1 database
+        run: bash .github/qa/d1-backup-drill.sh "$RUNNER_TEMP/d1-tools/node_modules/.bin/wrangler" "$GITHUB_WORKSPACE/qa-source/cloudflare/d1-qa-migrations"
