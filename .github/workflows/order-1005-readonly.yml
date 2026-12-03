@@ -1,0 +1,60 @@
+name: WOODELA order 1005 read-only audit
+on: workflow_dispatch
+permissions: {}
+jobs:
+  audit:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Check only the target order and discover operational schema coverage
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          CF_ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          [[ -n "$CF_TOKEN" && "$CF_ACCOUNT" =~ ^[a-fA-F0-9]{32}$ ]] ||
+            { echo 'Existing Cloudflare credential or account configuration unavailable'; exit 1; }
+          api="https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT"
+          target=woodela-orders-production
+          request() {
+            curl --disable --fail --silent --show-error --max-time 20 \
+              --header "Authorization: Bearer $CF_TOKEN" "$@"
+          }
+          db="$(request "$api/d1/database?name=$target" |
+            jq -er --arg name "$target" 'select(.success == true) |
+              [.result[] | select(.name == $name)] | select(length == 1) | .[0].uuid')" ||
+            { echo 'Production D1 lookup failed'; exit 1; }
+          [[ "$db" =~ ^[a-fA-F0-9-]{36}$ ]]
+          request "$api/workers/scripts/woodela-owner-orders-reader/settings" |
+            jq -e --arg db "$db" '(.success == true) and
+              any(.result.bindings[]; .type=="d1" and .name=="PRODUCTION_ORDERS" and .id==$db)' >/dev/null ||
+            { echo 'Production reader D1 binding could not be verified'; exit 1; }
+          sql="$(cat <<'SQL'
+          SELECT
+            (SELECT count(*) FROM orders WHERE seq = 5 AND order_day = '261202') AS matching_orders,
+            (SELECT count(*) FROM pragma_table_info('orders')
+             WHERE lower(name) IN ('status','order_status','tracking','tracking_number','shipping_status',
+                                   'shipped_at','collected_at','collected_amount','paid_at','updated_at')) AS operational_columns,
+            (SELECT count(*) FROM sqlite_schema WHERE type IN ('table','view') AND
+             (lower(name) LIKE '%audit%' OR lower(name) LIKE '%ship%' OR lower(name) LIKE '%fulfill%'
+              OR lower(name) LIKE '%payment%' OR lower(name) LIKE '%collect%'
+              OR lower(name) LIKE '%event%' OR lower(name) LIKE '%histor%'
+              OR lower(name) LIKE '%status%' OR lower(name) LIKE '%adjust%')) AS candidate_sources
+          SQL
+          )"
+          result="$(jq -cn --arg sql "$sql" '{sql:$sql}' |
+            request --request POST --header 'Content-Type: application/json' --data-binary @- \
+              "$api/d1/database/$db/query" |
+            jq -ce 'select(.success == true and (.result | length) == 1 and .result[0].success == true) |
+              .result[0].results | select(length == 1) | .[0] |
+              {matching_orders, operational_columns, candidate_sources} |
+              select(all(.[]; type == "number" and . >= 0 and . == floor))')" ||
+            { echo 'D1 SELECT failed. An authorization denial requires D1 data read access on the production account'; exit 1; }
+          {
+            printf 'Order WD-261202-1005 matches: %s\n' "$(jq -r '.matching_orders' <<< "$result")"
+            printf 'Recognized operational columns on orders: %s\n' "$(jq -r '.operational_columns' <<< "$result")"
+            printf 'Potential operational tables or views: %s\n' "$(jq -r '.candidate_sources' <<< "$result")"
+            echo 'Shipping, collection, and audit history remain unverified until their authoritative sources are confirmed.'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
