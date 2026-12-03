@@ -1,3 +1,4 @@
+import {dispatchWithRetry,retryDelay} from './push-retry.mjs';
 const utf8=new TextEncoder();
 const bytes=value=>Uint8Array.from(atob(value.replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0));
 const base64=value=>btoa(String.fromCharCode(...value)).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
@@ -52,9 +53,10 @@ export async function pushRequest(subscription,payload,vapid) {
     const signature=base64(new Uint8Array(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},signingKey,utf8.encode(input))));
     const authorization='vapid t='+input+'.'+signature+', k='+vapidPublic(vapid);
     stage='request';
+    const topic=payload.retryVersion===1?base64(new Uint8Array(await crypto.subtle.digest('SHA-256',utf8.encode(payload.order))).subarray(0,18)):null;
     return new Request(endpoint,{method:'POST',redirect:'manual',headers:{
       Authorization:authorization,'Content-Encoding':'aes128gcm','Content-Type':'application/octet-stream',
-      TTL:'600',Urgency:'high',
+      TTL:'600',Urgency:'high',...(topic?{Topic:topic}:{}),
     },body:join(salt,new Uint8Array([0,0,16,0,65]),publicKey,ciphertext)});
   } catch(error) {
     const kind=['DataError','OperationError','NotSupportedError','TypeError','InvalidAccessError'].includes(error?.name)?error.name:'Error';
@@ -86,15 +88,15 @@ export async function pushTestStatus(db,input) {
   if(!row) return {stage:'missing'};
   return {stage:row.test_pending?'queued':row.test_result??(row.test_requested?'unrecorded':'ready'),http:row.test_http};
 }
-export async function dispatchOwnerPush(db,vapid,testOrders,send=fetch) {
+export async function dispatchOwnerPush(db,vapid,testOrders,send=fetch,{retry=false,retryAfterSeq=0}={}) {
   const {results:devices}=await db.prepare('SELECT endpoint,subscription,subscribed_after,test_pending,test_requested FROM owner_push_devices').all();
   const transmit=async(device,payload)=>{
     let request;
     try { request=await pushRequest(JSON.parse(device.subscription),payload,vapid); }
     catch(error) {return {stage:/^encoding-[a-z-]+-[A-Za-z]+$/.test(error?.message)?error.message:'encoding'};}
     try {
-      const response=await send(request);
-      return {stage:response.ok?'accepted':'rejected',http:response.status};
+      const response=await send(request,{signal:AbortSignal.timeout(15000)});
+      return {stage:response.ok?'accepted':'rejected',http:response.status,retryAfter:retryDelay(response.headers.get('Retry-After'))};
     } catch {return {stage:'transport'};}
   };
   for(const device of devices) {
@@ -106,6 +108,11 @@ export async function dispatchOwnerPush(db,vapid,testOrders,send=fetch) {
         await db.prepare('UPDATE owner_push_devices SET test_result=?,test_http=? WHERE endpoint=? AND test_requested=?')
           .bind(result.stage,result.http??null,device.endpoint,device.test_requested).run();
       }
+    }
+    if(retry) {
+      const expired=await dispatchWithRetry(db,{...device,subscribed_after:Math.max(device.subscribed_after,retryAfterSeq)},row=>'WD-'+row.order_day+'-'+(1000+row.seq),testOrders,payload=>transmit(device,payload));
+      if(expired) await db.prepare('DELETE FROM owner_push_devices WHERE endpoint=?').bind(device.endpoint).run();
+      continue;
     }
     const {results:orders}=await db.prepare(`SELECT o.seq,o.order_day FROM orders o WHERE o.seq>?
       AND NOT EXISTS(SELECT 1 FROM owner_push_delivery d WHERE d.endpoint=? AND d.seq=o.seq)

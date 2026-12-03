@@ -1,0 +1,9 @@
+# WOODELA owner push rollout checklist
+QA candidate only. Do not merge or deploy without owner approval.
+
+- Record active production Worker deployment IDs, flags, scheduler, current maximum order sequence, and fresh encrypted rollback checkpoint. Record a D1 bookmark. The existing full encrypted backup passed SHA-256 verification, but its actual restore remains untested.
+- Confirm the owner Android device is running the V20 service worker with its IndexedDB receipt ledger. Preserve subscriptions and delivery state.
+- Review the additive migrations for the delivery state and attempt audit table against the active production schema. Do not run the QA migrations directory as a batch against production. Scope an approved execution to those two additive migrations on the verified orders database.
+- Publish with retry off first. At enablement set WOODELA_PUSH_RETRY_AFTER_SEQ to the current high-water sequence. Earlier orders, including owner-confirmed historical test order WD-261202-1005, are outside the retry scope. Orders arriving during cutover should be checked in the dashboard. A change to historical test classification affects reporting and needs separate owner approval.
+- Monitor only aggregate attempt states and sanitized provider HTTP statuses. HTTP 201 shows provider acceptance, not device delivery. Use the first naturally arriving qualifying order for live observation. Do not create a production test order.
+- On failure or duplicate delivery, pause the sender, record pending/accepted counts without endpoints, and revert the Worker configuration/version. Preserve additive tables. Reconcile pending delivery attempts before switching back to legacy mode, which skips rows already claimed. Keep checking new orders in the dashboard until delivery is stable. Never reset the whole live orders database for a sender rollback.
