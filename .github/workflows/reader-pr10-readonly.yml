@@ -1,0 +1,55 @@
+name: WOODELA reader PR 10 read-only preflight
+on: workflow_dispatch
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: woodela-reader-pr10-readonly
+  cancel-in-progress: false
+jobs:
+  preflight:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify the approved PR scope and pinned commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pr='repos/esmailredaallah-gif/woodela-desk/pulls/10'
+          gh api "$pr" | jq -e '
+            .state == "open" and .merged == false and
+            .base.ref == "release/woodela-production" and
+            .base.sha == "c49ae61b8ecaefbb3f097f4a8ad83dfbaae95c1a" and
+            .head.sha == "601db6332667ad851a1d7f3e9f73a3364551c6c7" and
+            .commits == 1 and .changed_files == 1' >/dev/null
+          gh api "$pr/files" | jq -e '
+            length == 1 and
+            .[0].filename == "cloudflare/owner-orders-reader.mjs" and
+            .[0].status == "modified" and .[0].additions == 1 and .[0].deletions == 1' >/dev/null
+      - name: Record active Worker deployment and rollback version
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+          CF_ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          [[ -n "$CF_TOKEN" ]] || { echo 'Existing production token is unavailable'; exit 1; }
+          [[ "$CF_ACCOUNT" =~ ^[0-9a-fA-F]{32}$ ]] || { echo 'Existing account variable is missing or invalid'; exit 1; }
+          reader=woodela-owner-orders-reader
+          api="https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/workers/scripts/$reader"
+          cf_get() {
+            curl --disable --fail --silent --show-error --max-time 25 --request GET \
+              --header "Authorization: Bearer $CF_TOKEN" "$api/$1"
+          }
+          deployment="$(cf_get deployments | jq -ce '
+            def uuid: type == "string" and test("^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$");
+            select(.success == true) | .result.deployments[0] |
+            select((.id | uuid) and (.versions | length == 1) and
+              .versions[0].percentage == 100 and (.versions[0].version_id | uuid)) |
+            {deployment: .id, version: .versions[0].version_id}')"
+          version="$(jq -er '.version' <<< "$deployment")"
+          cf_get "versions/$version" |
+            jq -e --arg version "$version" '.success == true and .result.id == $version' >/dev/null
+          printf 'Worker: %s\nDeployment: %s\nActive and pre-change rollback version (100%%): %s\n' \
+            "$reader" "$(jq -er '.deployment' <<< "$deployment")" "$version" | tee -a "$GITHUB_STEP_SUMMARY"
