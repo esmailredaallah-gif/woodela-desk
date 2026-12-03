@@ -1,7 +1,7 @@
 import {changeStoreDesign,readStoreDesign,previewDocument,storefront} from './store-design.mjs';
 import {dispatchOwnerPush,savePushSubscription,queuePushTest,pushTestStatus,vapidPublic} from './catalog-push.mjs';
 import {readSharedCatalog,updateSharedProduct,storeCatalogImage,readBoundedCatalogBody,catalogBodyDigest} from './shared-catalog.mjs';
-const TEST_ORDERS = new Set(['WD-261201-1001','WD-261201-1002','WD-261201-1003','WD-261201-1004']);
+const TEST_ORDERS = new Set(['WD-261201-1001','WD-261201-1002','WD-261201-1003','WD-261201-1004','WD-261202-1005']);
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Robots-Tag':'noindex'};
 const reply=(data,status=200)=>Response.json(data,{status,headers});
 const bytes=value=>Uint8Array.from(atob(value),char=>char.charCodeAt(0));
