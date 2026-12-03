@@ -1,5 +1,5 @@
 import orders from './orders-qa.mjs';
-import {catalogImage,managedImage,readSharedCatalog,renderSharedCatalog,renderCatalogDetail,renderCatalogCollection,renderCatalogSitemap} from './shared-catalog.mjs';
+import {catalogImage,managedImage,readSharedCatalog,renderSharedCatalog,renderCatalogDetail,preserveProductCampaign,renderCatalogCollection,renderCatalogSitemap} from './shared-catalog.mjs';
 
 import {readStoreDesign,renderStoreDesign,designPage,designSitemap} from './store-design.mjs';
 
@@ -44,7 +44,7 @@ return {
         const raw=source.ok?await source.text():null;
         const item=match?products.find(product=>product.id===match[1]):null;
         if(match&&!item) return new Response(null,{status:404,headers:{'Cache-Control':'no-store'}});
-        let document=match?renderCatalogDetail(raw,item):sitemap?renderCatalogSitemap(raw,products):renderCatalogCollection(raw,products,category);
+        let document=match?preserveProductCampaign(renderCatalogDetail(raw,item),url.searchParams):sitemap?renderCatalogSitemap(raw,products):renderCatalogCollection(raw,products,category);
         if(designEnabled){
           const design=await readStoreDesign(env.PRODUCTION_ORDERS);
           document=sitemap?designSitemap(document,design):renderStoreDesign(document,design);
