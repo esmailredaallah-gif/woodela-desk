@@ -647,7 +647,12 @@ if(quickAddSku && PRODUCTS.some(p=>p.id===quickAddSku&&Number.isFinite(p.price))
     const added=Math.min(quantity,25-before,50-totals().qty);
     if(added>0){cart[quickAddSku]=before+added;save();updateCart();}
   }
-  try{history.replaceState(null,'',location.pathname+'#cart')}catch(e){}
+  const campaign=new URLSearchParams();
+  for(const key of ['utm_source','utm_medium','utm_campaign','utm_content','utm_term','utm_id']){
+    const value=deepLinkParams.get(key);
+    if(value&&/^[\p{L}\p{N} ._~-]{1,120}$/u.test(value))campaign.set(key,value);
+  }
+  try{history.replaceState(null,'',location.pathname+(campaign.size?'?'+campaign:'')+'#cart')}catch(e){}
   openCart();
 }else if(location.hash==='#cart'){
   openCart();

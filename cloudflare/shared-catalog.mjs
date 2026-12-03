@@ -82,6 +82,17 @@ export async function catalogImage(db,path,head=false) {
 
 const escape=value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;');
 const jsonScript=value=>JSON.stringify(value).replaceAll('<','\\u003c');
+export function preserveProductCampaign(html, searchParams) {
+  const campaign = new URLSearchParams();
+  for (const key of ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term', 'utm_id']) {
+    const value = searchParams.get(key);
+    if (value && /^[\p{L}\p{N} ._~-]{1,120}$/u.test(value)) campaign.set(key, value);
+  }
+  if (!campaign.size) return html;
+  return html.replace(/href="(\/\?add=[a-z0-9-]+)(#cart)"/g,
+    (_, link, anchor) => `href="${link}&amp;${escape(campaign.toString())}${anchor}"`);
+}
+
 export function renderCatalogDetail(html,product) {
   const image='https://woodela.com'+product.image;
   const canonical='https://woodela.com/products/'+product.id+'.html';
