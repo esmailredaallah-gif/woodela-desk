@@ -1,0 +1,64 @@
+name: Worker checkout Sheets integration
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths: [.github/workflows/worker-orders-qa.yml, cloudflare/orders-qa.mjs, cloudflare/google-token.mjs]
+permissions: {}
+jobs:
+  orders:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build and test
+        run: |
+          node scripts/test_orders_qa.mjs
+          python3 -m pip install Pillow==13.0.0
+          python3 scripts/build_cloudflare.py
+          npm install --prefix .github/qa --no-audit --no-fund --no-save playwright@1.56.1
+          .github/qa/node_modules/.bin/playwright install --with-deps chromium
+          npm install --prefix "$RUNNER_TEMP/qa-tools" --no-audit --no-fund --no-save wrangler@4.169.1
+      - id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          project_id: woodela-qa
+          workload_identity_provider: projects/778928794780/locations/global/workloadIdentityPools/woodela-github-qa/providers/github-actions
+          service_account: woodela-qa-orders@woodela-qa.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_lifetime: 600s
+          access_token_scopes: https://www.googleapis.com/auth/spreadsheets
+          create_credentials_file: false
+      - name: Run Worker and browser against isolated Sheets tab
+        env:
+          WOODELA_QA_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          WOODELA_QA_BACKEND: worker
+        run: |
+          set -eu
+          umask 077
+          export QA_SHEETS_TAB="Worker QA $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'if [ -n "${server:-}" ]; then kill "$server" 2>/dev/null || true; fi; rm -f "$RUNNER_TEMP/woodela-qa.vars"' EXIT
+          python3 .github/qa/worker_sheet.py setup
+          {
+            printf 'QA_SHEETS_ACCESS_TOKEN=%s\n' "$WOODELA_QA_ACCESS_TOKEN"
+            printf 'QA_SHEETS_TAB=%s\n' "$QA_SHEETS_TAB"
+            printf 'QA_ORIGIN=http://127.0.0.1:4181\n'
+            printf 'QA_TURNSTILE_SITE_KEY=1x00000000000000000000AA\n'
+            printf 'QA_TURNSTILE_SECRET=1x0000000000000000000000000000000AA\n'
+          } > "$RUNNER_TEMP/woodela-qa.vars"
+          env -u WOODELA_QA_ACCESS_TOKEN "$RUNNER_TEMP/qa-tools/node_modules/.bin/wrangler" dev \
+            --config cloudflare/wrangler.orders-qa.toml --ip 127.0.0.1 --port 4181 \
+            --env-file "$RUNNER_TEMP/woodela-qa.vars" --persist-to "$RUNNER_TEMP/orders-state" &
+          server=$!
+          curl -fsS --retry 25 --retry-all-errors --retry-delay 1 http://127.0.0.1:4181/ -o /dev/null
+          env -u WOODELA_QA_ACCESS_TOKEN node .github/qa/checkout.cjs
+          python3 .github/qa/worker_sheet.py verify

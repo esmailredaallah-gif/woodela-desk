@@ -1,0 +1,140 @@
+name: Cloudflare preview build
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths:
+      - index.html
+      - wooden-*.html
+      - products/**
+      - assets/**
+      - robots.txt
+      - sitemap.xml
+      - woodela-og.jpg
+      - cloudflare/**
+      - scripts/build_cloudflare.py
+      - scripts/apps-script/**
+      - scripts/test_cloudflare.cjs
+      - .github/workflows/cloudflare-preview.yml
+permissions:
+  contents: read
+concurrency:
+  group: woodela-cloudflare-preview-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  verify-preview:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and check staged files
+        run: |
+          python -m pip install Pillow==13.0.0
+          python scripts/test_store.py
+          python scripts/build_cloudflare.py
+          node scripts/test_cloudflare.cjs
+      - name: Verify routes and preview isolation in Wrangler
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          npx --yes --package=wrangler@4.169.1 wrangler dev --config cloudflare/wrangler.toml --ip 127.0.0.1 --port 4185 >"$RUNNER_TEMP/wrangler.log" 2>&1 &
+          trap 'kill "$!" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            if curl -fsS http://127.0.0.1:4185/ -o /dev/null; then break; fi
+            sleep 1
+          done
+          cat >"$RUNNER_TEMP/check-woodela-preview.py" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from urllib.error import HTTPError
+          from urllib.request import HTTPRedirectHandler, build_opener
+          from xml.etree import ElementTree
+
+          host = sys.argv[1]
+          client = build_opener()
+          client.addheaders = [('User-Agent', 'WOODELA-Deployment-Check/1.0')]
+          paths = ['/', '/wooden-trays.html', '/wooden-snack-boxes.html']
+          paths += ['/products/' + p.name for p in Path('products').glob('*.html')]
+          assert len(paths) == 14
+          sitemap = ElementTree.parse('dist/cloudflare/sitemap.xml')
+          entries = sitemap.findall('{*}url/{*}loc')
+          expected_urls = {'https://woodela.com' + path for path in paths}
+          assert len(entries) == len(paths) and {entry.text for entry in entries} == expected_urls
+          with client.open(host + '/sitemap.xml', timeout=10) as response:
+              assert response.read() == Path('dist/cloudflare/sitemap.xml').read_bytes()
+          with client.open(host + '/robots.txt', timeout=10) as response:
+              assert response.read() == b'User-agent: *\nDisallow: /\n'
+          for path in paths:
+              with client.open(host + path, timeout=5) as response:
+                  assert response.status == 200 and response.url == host + path, path
+                  assert 'noindex' in response.headers['X-Robots-Tag'], path
+                  page = response.read().decode()
+                  canonical = re.findall(r'<link\b[^>]*\brel="canonical"[^>]*>', page)
+                  assert len(canonical) == 1 and f'href="https://woodela.com{path}"' in canonical[0], path
+                  if path == '/':
+                      assert 'const GOOGLE_SHEETS_WEBAPP_URL="";' in page
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = build_opener(NoRedirect())
+          opener.addheaders = client.addheaders
+          aliases = {alias: path for path in paths[1:] for alias in (path[:-5], path[:-5] + '/')}
+          aliases.update({'/index.html': '/', '/index': '/'})
+          for alias, destination in aliases.items():
+              try:
+                  opener.open(host + alias + '?utm_source=qa', timeout=5)
+              except HTTPError as error:
+                  assert error.code == 301, (alias, error.code)
+                  target = urlsplit(error.headers['Location'])
+                  assert target.path == destination and target.query == 'utm_source=qa', alias
+                  assert target.netloc == urlsplit(host).netloc, alias
+              else:
+                  raise AssertionError(f'Expected a redirect: {alias}')
+          for path in ['/woodela-qa.html', '/index-9.html', '/docs/release-review.md', '/products/unknown']:
+              try:
+                  client.open(host + path, timeout=5)
+              except HTTPError as error:
+                  assert error.code == 404, path
+              else:
+                  raise AssertionError(f'Unexpected published file: {path}')
+          print('Verified all 14 exact public routes, noindex and preview exclusion.')
+          PY
+          python "$RUNNER_TEMP/check-woodela-preview.py" http://127.0.0.1:4185 || { cat "$RUNNER_TEMP/wrangler.log"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: woodela-cloudflare-preview
+          path: |
+            dist/cloudflare
+            cloudflare
+          retention-days: 2
+      # The D1 QA branch now owns woodela-qa deployments.
+      - name: Deploy and verify the existing QA Worker
+        if: ${{ false }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "QA deployment skipped. Configure the Worker-scoped token and account ID."
+            exit 0
+          fi
+          npx --yes --package=wrangler@4.169.1 wrangler deploy --config cloudflare/wrangler.toml
+          unset CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+          for attempt in 1 2 3; do
+            if python "$RUNNER_TEMP/check-woodela-preview.py" https://woodela-qa.fluff-peanut.workers.dev; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 5; fi
+          done
+          exit 1
