@@ -1,0 +1,237 @@
+name: Release the QA-verified homepage image editor
+on:
+  push:
+    branches: [audit/hero-worker-version-preflight]
+    paths: [.github/workflows/hero-design-release.yml]
+permissions: {}
+concurrency:
+  group: woodela-production-publish
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PROD_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+    steps:
+      - name: Stage both new Worker versions, activate, and verify or restore
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          api=https://api.cloudflare.com/client/v4/accounts/3933fe1ee8011f69a4c52e28d0398002/workers
+          site=woodela-production
+          control=woodela-control
+          site_old=280ca814-b9fd-49db-9e02-d0f7c05ca78e
+          control_old=e49610e1-5e9c-48b4-b712-5e4017473a42
+          scratch="$(mktemp -d)"
+          cd "$scratch"
+          get_cf() { curl -fsS --max-time 30 -H "Authorization: Bearer $PROD_TOKEN" "$1"; }
+          live() {
+            get_cf "$api/scripts/$1/deployments" |
+              jq -ce '.result.deployments[0] | {id,versions:[.versions[]|{version_id,percentage}]}'
+          }
+          apply_versions() {
+            local worker="$1" body="$2" code
+            code="$(curl -sS --max-time 25 -w '%{http_code}' -o deployment-response.json -X POST               -H "Authorization: Bearer $PROD_TOKEN" -H 'Content-Type: application/json'               --data-binary @"$body" "$api/scripts/$worker/deployments")"
+            [[ "$code" == 2* ]] && jq -e '.success' deployment-response.json >/dev/null
+          }
+          finish() {
+            local status=$? restored=1 worker
+            trap - EXIT
+            for worker in "$control" "$site"; do
+              if [ "$status" -ne 0 ] && [ -f "$worker.changed" ]; then
+                if apply_versions "$worker" "$worker.rollback" &&
+                   live "$worker" | jq -c '.versions' | cmp - "$worker.before-versions"; then
+                  echo "$worker: original traffic restored and checked"
+                else
+                  echo "$worker: automatic rollback did not verify"
+                  restored=0
+                fi
+              fi
+            done
+            rm -rf "$scratch"
+            if [ "$restored" -ne 1 ]; then exit 2; fi
+            exit "$status"
+          }
+          trap finish EXIT
+          live woodela-owner-orders-reader > reader.before
+          confirm_before() {
+            local worker="$1" expected="$2"
+            live "$worker" > "$worker.before"
+            jq -e --arg v "$expected" '(.versions|map(select(.percentage>0))|map(.version_id))==[$v]' "$worker.before" >/dev/null
+            jq -c '.versions' "$worker.before" > "$worker.before-versions"
+            jq '{strategy:"percentage",versions}' "$worker.before" > "$worker.rollback"
+            get_cf "$api/workers/$worker/versions/$expected?include=modules" > "$worker.exact"
+            jq -e --arg v "$expected" '.success and .result.id==$v and (.result.modules|length)>0' "$worker.exact" >/dev/null
+          }
+          confirm_before "$site" "$site_old"
+          confirm_before "$control" "$control_old"
+          get_cf "$api/scripts/$site/versions/$site_old" | jq -er '.result.resources.script.etag' > expected-etag
+          curl -fsS --max-time 20 -o /dev/null -D latest-headers -H "Authorization: Bearer $PROD_TOKEN" "$api/scripts/$site"
+          test "$(awk -F'"' 'tolower($1) ~ /^etag:/{print $2}' latest-headers | tr -d '\r')" = "$(cat expected-etag)"
+          curl -fsS --max-time 20 'https://woodela.com/' -o storefront.before
+          curl -fsS --max-time 20 'https://woodela.com/products/breakfast-mosaic.html' -o product.before
+          curl -fsS --max-time 20 'https://woodela.com/assets/meta-full-tracker-c7ea6b08a88f.js' -o tracker.before
+          curl -fsS --max-time 20 'https://woodela-control.fluff-peanut.workers.dev/owner-login' -o control.before
+          cat > patch.py <<'PYTHON'
+          import base64, hashlib, json, re, sys
+          from pathlib import Path
+          
+          def once(body, old, new):
+              if body.count(old) != 1:
+                  raise ValueError(f'Unexpected source shape: {old[:65]}')
+              return body.replace(old,new,1)
+          
+          def edit_ui(body):
+              pattern=r'("/admin/app.js": \["text/javascript; charset=utf-8", ")([A-Za-z0-9+/=]+)("\])'
+              match=re.search(pattern,body)
+              if not match:
+                  raise ValueError('Missing embedded editor')
+              app=base64.b64decode(match[2]).decode()
+              start=app.index('        <section><h3>البنر المنشور')
+              end=app.index('\n      </div>',start)
+              app=app[:start]+'''        <section><h3>صورة الواجهة الرئيسية المنشورة</h3>${imagePreview(published.heroImage??baseline?.heroImage,'صورة الواجهة الرئيسية المنشورة')}</section>
+                  <section><h3>البنر الإضافي المنشور</h3>${imagePreview(published.bannerImage,'صورة البنر الإضافي المنشور')}
+                    <p>${h(published.banner??'لا توجد رسالة بنر مخصصة.')}</p></section>'''+app[end:]
+              app=once(app,"${uploadField('صورة البنر','bannerImage')}",'''${uploadField('صورة الواجهة الرئيسية','heroImage')}
+                  ${draft.heroImage||published.heroImage?'<label><input type="checkbox" name="clearHero">استعادة صورة الواجهة الأصلية</label>':''}
+                  ${uploadField('صورة البنر الإضافي','bannerImage')}''')
+              app=once(app,"['bannerImage','clearBanner']","['bannerImage','clearBanner'],['heroImage','clearHero']")
+              app=once(app,"design[name]=await upload(data.get(name),data.has(clear)?'':draft[name],'production-catalog-image');","""const file=data.get(name);
+                if(name==='heroImage'&&file?.size&&data.has(clear)) throw new Error('اختر صورة جديدة أو استعادة الصورة الأصلية.');
+                design[name]=await upload(file,data.has(clear)?'':draft[name],'production-catalog-image');""")
+              app=once(app,"if(!hasChanges(design)) throw","if(!hasChanges(design)&&!(published.heroImage&&!design.heroImage)) throw")
+              return body[:match.start(2)] + base64.b64encode(app.encode()).decode() + body[match.end(2):]
+          
+          def edit_renderer(body, compiled, qa=False):
+              marker='  if (!home) return html;' if compiled else '  if(!home) return html;'
+              injection=r'''
+            if (design.heroImage && managedImage.test(design.heroImage)) {
+              const hero = `<img src="${escape(design.heroImage)}" alt="الصورة الرئيسية لمتجر WOODELA" fetchpriority="high" decoding="async">`;
+              html = html.replace(/(<figure class="warm-scene">)[\s\S]*?(<\/figure>)/, (_, start, end) => start + hero + end);
+            }'''
+              if qa:
+                  # The isolated QA template has no default hero. Insert a slot only for a configured image.
+                  injection=injection.replace('    html = html.replace(',r'''    if (!html.includes('<figure class="warm-scene">')) {
+                html = html.replace(/(<div class="offer" id="shipping">[\s\S]*?<\/div>)/, '$1<figure class="warm-scene"></figure>');
+              }
+              html = html.replace(''')
+              # Use the renderer's existing escaping helper, which esbuild renamed in the combined QA bundle.
+              if qa:
+                  span=body[body.index('function renderStoreDesign'):][:6500]
+                  names=re.findall(r'\$\{(escape\w*)\(design.intro\)\}',span)
+                  if len(names)!=1:
+                      raise ValueError('Cannot match QA escape helper')
+                  injection=injection.replace('escape(design.heroImage)',names[0]+'(design.heroImage)')
+              return once(body, marker, marker+injection)
+          
+          def patch(worker,name,body):
+              if worker=='woodela-production' and name=='orders-production.js':
+                  return edit_renderer(body,True)
+              if worker=='woodela-control' and name=='store-design.mjs':
+                  return edit_renderer(once(body,"['logo','bannerImage']","['logo','bannerImage','heroImage']"),False)
+              if worker=='woodela-control' and name=='design-bridge.mjs':
+                  # An explicit restoration may be the only difference from the published design.
+                  body=once(body,'!hasOverrides(draft)||equal(draft,published)','(!hasOverrides(draft)&&!published.heroImage)||equal(draft,published)')
+                  return once(body,'!hasOverrides(next)||equal(next,published)','(!hasOverrides(next)&&!published.heroImage)||equal(next,published)')
+              if worker=='woodela-control' and name=='woodela-control.mjs':
+                  return edit_ui(body)
+              if worker=='woodela-control-qa-standalone' and name=='worker.mjs':
+                  body=once(body,'["logo", "bannerImage"]','["logo", "bannerImage", "heroImage"]')
+                  body=edit_renderer(body,True,True)
+                  body=once(body,'|| !designHasOverrides(next))','|| (!designHasOverrides(next) && !published?.heroImage))')
+                  body=once(body,'!Object.keys(valid).length || JSON.stringify(valid)', '(!Object.keys(valid).length && !state.published.heroImage) || JSON.stringify(valid)')
+                  return edit_ui(body)
+              return body
+          
+          if __name__=='__main__':
+              worker,source,out=sys.argv[1:]
+              d=json.loads(Path(source).read_text())['result']
+              expected={'woodela-control-qa-standalone':1,'woodela-production':1,'woodela-control':3}[worker]
+              result=Path(out)
+              result.mkdir(parents=True,exist_ok=True)
+              changed=set()
+              for module in d['modules']:
+                  name=module['name']
+                  if not re.fullmatch(r'[A-Za-z0-9_.-]+',name):
+                      raise ValueError('Unsupported module name')
+                  source=base64.b64decode(module['content_base64'],validate=True)
+                  patched=patch(worker,name,source.decode()).encode()
+                  if patched!=source: changed.add(name)
+                  (result/name).write_bytes(patched)
+              if len(changed)!=expected: raise ValueError(f'Unexpected modified modules: {changed}')
+              print(worker, 'changed modules:', ', '.join(sorted(changed)))
+          PYTHON
+          for worker in "$site" "$control"; do
+            python patch.py "$worker" "$worker.exact" "$worker-candidate"
+          done
+          node --check "$control-candidate/woodela-control.mjs"
+          node --check "$control-candidate/design-bridge.mjs"
+          node --check "$control-candidate/store-design.mjs"
+          node --input-type=module --check < "$site-candidate/orders-production.js"
+          python - "$site" "$control" <<'PYTHON'
+          import base64, json, sys
+          from pathlib import Path
+          for worker in sys.argv[1:]:
+              ver=json.loads(Path(worker+'.exact').read_text())['result']
+              request={k:ver[k] for k in ('main_module','compatibility_date','compatibility_flags','usage_model','limits','placement') if k in ver}
+              request['annotations']={'workers/message':'WOODELA independent homepage image editor'}
+              if worker=='woodela-production':
+                  request['keep_assets']=True
+                  request['bindings']=[{'type':'inherit','name':x['name']} for x in ver['bindings'] if x['type']!='assets']
+              else:
+                  request['bindings']=[{'type':'inherit','name':x['name'],'version_id':ver['id']} for x in ver['bindings']]
+                  request['modules']=[{**{k:m[k] for k in ('name','content_type')}, 'content_base64':base64.b64encode(Path(worker+'-candidate',m['name']).read_bytes()).decode()} for m in ver['modules']]
+              Path(worker+'.upload').write_text(json.dumps(request))
+          PYTHON
+          post() {
+            local worker="$1" path="$2" code
+            shift 2
+            code="$(curl -sS --max-time 60 -w '%{http_code}' -o "$worker.response" -X POST               -H "Authorization: Bearer $PROD_TOKEN" "$@" "$path")"
+            if [[ "$code" != 2* ]] || ! jq -e '.success' "$worker.response" >/dev/null; then
+              echo "$worker upload HTTP $code"; jq -c '[.errors[]?|.code]' "$worker.response"; return 1
+            fi
+            jq -er '.result.id' "$worker.response"
+          }
+          live "$site" | cmp - "$site.before"
+          live "$control" | cmp - "$control.before"
+          site_new="$(post "$site" "$api/scripts/$site/versions"             -F "metadata=@$site.upload;type=application/json"             -F "orders-production.js=@$site-candidate/orders-production.js;type=application/javascript+module"             -F "_headers=@$site-candidate/_headers;type=text/plain")"
+          control_new="$(post "$control" "$api/workers/$control/versions" -H 'Content-Type: application/json' --data-binary @"$control.upload")"
+          echo "Staged storefront $site_new and CONTROL $control_new"
+          get_cf "$api/workers/$site/versions/$site_new?include=modules" > "$site.staged"
+          get_cf "$api/workers/$control/versions/$control_new?include=modules" > "$control.staged"
+          python - "$site" "$control" <<'PYTHON'
+          import base64, json, sys
+          from pathlib import Path
+          for worker in sys.argv[1:]:
+              original=json.loads(Path(worker+'.exact').read_text())['result']
+              staged=json.loads(Path(worker+'.staged').read_text())['result']
+              assert original['main_module']==staged['main_module'], 'Main module changed'
+              assert original.get('assets')==staged.get('assets'), 'Asset configuration changed'
+              assert original['bindings']==staged['bindings'], 'Worker bindings changed'
+              assert original['compatibility_date']==staged['compatibility_date']
+              assert original.get('compatibility_flags',[])==staged.get('compatibility_flags',[])
+              expected={x['name'] for x in original['modules']}
+              assert {x['name'] for x in staged['modules']}==expected
+              for mod in staged['modules']:
+                  assert base64.b64decode(mod['content_base64'])==Path(worker+'-candidate',mod['name']).read_bytes()
+          print('Exact uploaded code, original resources and unchanged compatibility verified')
+          PYTHON
+          activate() {
+            local worker="$1" version="$2"
+            live "$worker" | cmp - "$worker.before"
+            jq -n --arg v "$version" '{strategy:"percentage",versions:[{version_id:$v,percentage:100}]}' > "$worker.target"
+            touch "$worker.changed"
+            apply_versions "$worker" "$worker.target"
+            live "$worker" | jq -e --arg v "$version" '(.versions|map(select(.percentage>0)))==[{version_id:$v,percentage:100}]' >/dev/null
+          }
+          activate "$site" "$site_new"
+          curl -fsS --max-time 20 'https://woodela.com/' | cmp - storefront.before
+          curl -fsS --max-time 20 'https://woodela.com/products/breakfast-mosaic.html' | cmp - product.before
+          curl -fsS --max-time 20 'https://woodela.com/assets/meta-full-tracker-c7ea6b08a88f.js' | cmp - tracker.before
+          activate "$control" "$control_new"
+          curl -fsS --max-time 20 'https://woodela-control.fluff-peanut.workers.dev/owner-login' | cmp - control.before
+          test "$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' 'https://woodela-control.fluff-peanut.workers.dev/api/production-design')" = 401
+          live woodela-owner-orders-reader | cmp - reader.before
+          echo "Verified both releases at 100%, unchanged home and product content, existing owner protection, and unchanged orders reader."
