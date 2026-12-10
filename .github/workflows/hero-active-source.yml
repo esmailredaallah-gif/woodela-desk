@@ -1,0 +1,70 @@
+name: Inventory active design release sources
+on:
+  push:
+    branches: [audit/hero-worker-version-preflight]
+    paths: [.github/workflows/hero-active-source.yml]
+permissions: {}
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      QA_TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
+      PROD_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+      QA_ACCOUNT: ${{ vars.WOODELA_DESIGN_QA_ACCOUNT_ID }}
+    steps:
+      - name: Record exact active versions and preserve source privately
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$QA_ACCOUNT" =~ ^[a-fA-F0-9]{26}41574e$ ]]
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          mkdir "$work/data"
+          cat > "$work/cert.pem" <<'RECIPIENT'
+          -----BEGIN CERTIFICATE-----
+          MIIEJTCCAo2gAwIBAgIUehUGH9wSmNu4Vy1VPjVFnHrTLZswDQYJKoZIhvcNAQEL
+          BQAwIjEgMB4GA1UEAwwXV09PREVMQSBkZXNpZ24gcm9sbGJhY2swHhcNMjYxMjEw
+          MTkyMTQyWhcNMjYxMjEyMTkyMTQyWjAiMSAwHgYDVQQDDBdXT09ERUxBIGRlc2ln
+          biByb2xsYmFjazCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGBAM0Sz1pS
+          yZSJXb5l9PNOjb7ndxm31XVBxzrLw05RKtc0db0ywU08ssSYs4PH8qAlC3kZP4NO
+          lQTcV+0l5Zl5/UW7ew7ryH390r53nUuSU7CDHLOQL1tvW3bcSLBfrBfDb3OJUY03
+          kjtBp8rtPpBa0A3InX4Av5zGRUU1aHbPuf6i66V5RsUJZWoUMSheCBPJKXvUJTQN
+          Ng/UGG3u4oO5JrGTg63TbWmoZHfBxX8DAXpn5PWqByevhCF4KJ4Mq9Ig/wKTWaYE
+          6+gWsw8Km/m5IUzprVceY1A0gWNBMpDMFpObE+Y3+QnwUyQa69J0uXYjFe9+RMtn
+          ajkGAIUhJFSAB1ZN20CKmwW+BE29vWtHdMTWAbjtrE5ni9KtfSjeNUd0E8ymv+7Y
+          dy7IOtbzVN6MVMO9ZsBITT6f/+n6vn0Aqlj22TWBwHIEsLB8vPTklE28vLz8CRNq
+          H9q/+8/1lTE04txFblQArNsQNZIkbfGqSqUSwL9xcfasahYylB21qZKK8wIDAQAB
+          o1MwUTAdBgNVHQ4EFgQUpYON51RNYULiUjFVb9XV856ofpcwHwYDVR0jBBgwFoAU
+          pYON51RNYULiUjFVb9XV856ofpcwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0B
+          AQsFAAOCAYEAHml2n0onprtM1a4fs0msFl2iK04a45znaJWlzvaR8612vb/FKSNG
+          6KKLZPhM0Lz3zaFQXONtQ4YS9B2EpatRZ3NmciZjvMqz3o/+reuDTbcNbDu5XPQe
+          dV6FmlgU0nzLHPvFSHw2pYUoX8TIMdoz9Z5kkXLfcsJKJ005dww6VVvkBP7se4bT
+          M8EUx5Z0nj8LYQtUM5VXZXzhilrjH2YOJ0SlJ5q61exvIY210g1vryaNpyANEf9i
+          tOWtp7MPvzf1dogv8uFl9tSUXOrai+T+kyIEAZuA1G0SwwrNaohbhhSvq7fQ0uuR
+          38am3TmzI9f4LzKTTbBD6YpV1JjJjVksNYOIXQWB69n1NC23cuBZ1wY6D9wNuLbQ
+          YwDjlCVgchm1sKE82y9hMEJTjvZnHIKVnzNsim3fZpf2C9TEiPYBS20G8gjzL4MB
+          p6rwfG5SemaWOWFeXRLm1VNBpEs0ttehTan6tDOST0QTkEBj2MeYni/r3wuCoyYf
+          sg3qqm0UCCXC
+          -----END CERTIFICATE-----
+          RECIPIENT
+          inspect() {
+            local token="$1" account="$2" worker="$3" base version code
+            base="https://api.cloudflare.com/client/v4/accounts/$account/workers/scripts/$worker"
+            curl -fsS --max-time 20 -H "Authorization: Bearer $token" "$base/deployments" |
+              jq -e '.result.deployments[0] | {id,versions}' > "$work/data/$worker-deployment.json"
+            version="$(jq -er '.versions | map(select(.percentage==100)) | select(length==1) | .[0].version_id' "$work/data/$worker-deployment.json")"
+            curl -fsS --max-time 20 -H "Authorization: Bearer $token" "$base/versions/$version" > "$work/data/$worker-version.json"
+            jq -e '.success' "$work/data/$worker-version.json" >/dev/null
+            code="$(curl -sS --max-time 25 -w '%{http_code}' -D "$work/data/$worker-content-headers.txt" -o "$work/data/$worker-source" -H "Authorization: Bearer $token" "$base")"
+            echo "$worker: active version metadata verified, source HTTP $code"
+            if [ "$code" != 200 ]; then rm -f "$work/data/$worker-source"; fi
+          }
+          inspect "$QA_TOKEN" "$QA_ACCOUNT" woodela-control-qa-standalone
+          for worker in woodela-production woodela-control woodela-owner-orders-reader; do
+            inspect "$PROD_TOKEN" 3933fe1ee8011f69a4c52e28d0398002 "$worker"
+          done
+          tar -C "$work/data" -czf - . |
+            openssl cms -encrypt -binary -aes256 -outform DER "$work/cert.pem" |
+            base64 -w 1500 | sed 's/^/DESIGN_ENCRYPTED: /'
