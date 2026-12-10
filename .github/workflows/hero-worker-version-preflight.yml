@@ -35,6 +35,16 @@ jobs:
             fi
           }
           status=0
+          if [[ "$QA_ACCOUNT" != *41574e && -n "$QA_TOKEN" ]]; then
+            accounts="$(mktemp)"
+            code="$(curl --silent --show-error --max-time 15 -o "$accounts" -w '%{http_code}' \
+              -H "Authorization: Bearer $QA_TOKEN" 'https://api.cloudflare.com/client/v4/accounts')"
+            if [ "$code" = 200 ]; then
+              QA_ACCOUNT="$(jq -r '[.result[]?.id | select(endswith("41574e"))] | if length==1 then .[0] else "" end' "$accounts")"
+            fi
+            rm -f "$accounts"
+            echo "Existing QA credential account discovery: HTTP $code"
+          fi
           if [[ "$QA_ACCOUNT" == *41574e ]]; then
             check "$QA_TOKEN" "$QA_ACCOUNT" woodela-control-qa-standalone || status=1
           else
