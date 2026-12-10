@@ -57,7 +57,7 @@ jobs:
               "https://api.cloudflare.com/client/v4/accounts/$account/workers/scripts/$worker/deployments")"
             if [ "$code" = 200 ] && jq -e '.success and ((.result.deployments[0].versions | map(.percentage) | add) == 100)' "$response" >/dev/null; then
               if [ "$account" = 3933fe1ee8011f69a4c52e28d0398002 ]; then
-                jq -e --arg worker "$worker" '.result.deployments[0] | {worker:$worker, deployment:id, versions:[.versions[] | {version_id,percentage}]}' "$response" > "$checkpoint/$worker.json"
+                jq -e --arg worker "$worker" '.result.deployments[0] | {worker:$worker, deployment:.id, versions:[.versions[] | {version_id,percentage}]}' "$response" > "$checkpoint/$worker.json" || return 1
               fi
               echo "$worker: active deployment readable"
               rm -f "$response"
