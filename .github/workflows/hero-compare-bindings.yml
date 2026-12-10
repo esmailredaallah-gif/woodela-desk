@@ -1,0 +1,75 @@
+name: Compare staged design bindings
+on:
+  push:
+    branches: [audit/hero-worker-version-preflight]
+    paths: [.github/workflows/hero-compare-bindings.yml]
+permissions: {}
+concurrency:
+  group: woodela-production-publish
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PROD_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+    steps:
+      - name: Stage both new Worker versions, activate, and verify or restore
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          api=https://api.cloudflare.com/client/v4/accounts/3933fe1ee8011f69a4c52e28d0398002/workers
+          site=woodela-production
+          control=woodela-control
+          site_old=280ca814-b9fd-49db-9e02-d0f7c05ca78e
+          control_old=e49610e1-5e9c-48b4-b712-5e4017473a42
+          scratch="$(mktemp -d)"
+          cd "$scratch"
+          get_cf() { curl -fsS --max-time 30 -H "Authorization: Bearer $PROD_TOKEN" "$1"; }
+          live() {
+            get_cf "$api/scripts/$1/deployments" |
+              jq -ce '.result.deployments[0] | {id,versions:[.versions[]|{version_id,percentage}]}'
+          }
+          apply_versions() {
+            local worker="$1" body="$2" code
+            code="$(curl -sS --max-time 25 -w '%{http_code}' -o deployment-response.json -X POST               -H "Authorization: Bearer $PROD_TOKEN" -H 'Content-Type: application/json'               --data-binary @"$body" "$api/scripts/$worker/deployments")"
+            [[ "$code" == 2* ]] && jq -e '.success' deployment-response.json >/dev/null
+          }
+          finish() {
+            local status=$? restored=1 worker
+            trap - EXIT
+            for worker in "$control" "$site"; do
+              if [ "$status" -ne 0 ] && [ -f "$worker.changed" ]; then
+                if apply_versions "$worker" "$worker.rollback" &&
+                   live "$worker" | jq -c '.versions' | cmp - "$worker.before-versions"; then
+                  echo "$worker: original traffic restored and checked"
+                else
+                  echo "$worker: automatic rollback did not verify"
+                  restored=0
+                fi
+              fi
+            done
+            rm -rf "$scratch"
+            if [ "$restored" -ne 1 ]; then exit 2; fi
+            exit "$status"
+          }
+          trap finish EXIT
+          for worker in "$site" "$control"; do
+            if [[ "$worker" == "$site" ]]; then old="$site_old"; new=95b240c5-65dc-4997-bf81-738793b63676; else old="$control_old"; new=d0fc3c2c-a232-4eec-ae19-5a81eef88b82; fi
+            for pair in "old:$old" "new:$new"; do
+              get_cf "$api/workers/$worker/versions/${pair#*:}" > "$worker.${pair%:*}"
+            done
+          done
+          python - <<'PY'
+          import json
+          for worker in ('woodela-production','woodela-control'):
+              old,new=[json.load(open(worker+'.'+x))['result'] for x in ('old','new')]
+              a,b=[{k['name']:k for k in d['bindings']} for d in (old,new)]
+              print(worker,'order-only',a==b and old['bindings']!=new['bindings'])
+              print('missing',sorted(a.keys()-b.keys()),'additional',sorted(b.keys()-a.keys()))
+              for key in sorted(a.keys()&b.keys()):
+                  fields=[f for f in sorted(a[key].keys()|b[key].keys()) if a[key].get(f)!=b[key].get(f)]
+                  if fields: print('changed',key,fields)
+              print('assets config same:',old.get('assets')==new.get('assets'))
+          PY
