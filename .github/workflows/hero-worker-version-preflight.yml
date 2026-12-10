@@ -11,7 +11,7 @@ jobs:
     env:
       QA_TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
       PROD_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
-      QA_ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+      QA_ACCOUNT: ${{ vars.WOODELA_DESIGN_QA_ACCOUNT_ID || vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - name: Check the existing credentials against active deployment endpoints
         shell: bash
