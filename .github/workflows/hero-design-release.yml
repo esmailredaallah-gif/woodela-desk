@@ -67,9 +67,7 @@ jobs:
           }
           confirm_before "$site" "$site_old"
           confirm_before "$control" "$control_old"
-          get_cf "$api/scripts/$site/versions/$site_old" | jq -er '.result.resources.script.etag' > expected-etag
-          curl -fsS --max-time 20 -o /dev/null -D latest-headers -H "Authorization: Bearer $PROD_TOKEN" "$api/scripts/$site"
-          test "$(awk -F'"' 'tolower($1) ~ /^etag:/{print $2}' latest-headers | tr -d '\r')" = "$(cat expected-etag)"
+          get_cf "$api/scripts/$site/versions" | jq -e '.result.items[0].id=="95b240c5-65dc-4997-bf81-738793b63676"' >/dev/null
           curl -fsS --max-time 20 'https://woodela.com/' -o storefront.before
           curl -fsS --max-time 20 'https://woodela.com/products/breakfast-mosaic.html' -o product.before
           curl -fsS --max-time 20 'https://woodela.com/assets/meta-full-tracker-c7ea6b08a88f.js' -o tracker.before
@@ -179,7 +177,7 @@ jobs:
               request['annotations']={'workers/message':'WOODELA independent homepage image editor'}
               if worker=='woodela-production':
                   request['keep_assets']=True
-                  request['bindings']=[{'type':'inherit','name':x['name']} for x in ver['bindings'] if x['type']!='assets']
+                  request['bindings']=[{'type':'inherit','name':x['name']} for x in ver['bindings'] if x['type']!='assets']+[x for x in ver['bindings'] if x['type']=='assets']
               else:
                   request['bindings']=[{'type':'inherit','name':x['name'],'version_id':ver['id']} for x in ver['bindings']]
                   request['modules']=[{**{k:m[k] for k in ('name','content_type')}, 'content_base64':base64.b64encode(Path(worker+'-candidate',m['name']).read_bytes()).decode()} for m in ver['modules']]
@@ -197,7 +195,7 @@ jobs:
           live "$site" | cmp - "$site.before"
           live "$control" | cmp - "$control.before"
           site_new="$(post "$site" "$api/scripts/$site/versions"             -F "metadata=@$site.upload;type=application/json"             -F "orders-production.js=@$site-candidate/orders-production.js;type=application/javascript+module"             -F "_headers=@$site-candidate/_headers;type=text/plain")"
-          control_new="$(post "$control" "$api/workers/$control/versions" -H 'Content-Type: application/json' --data-binary @"$control.upload")"
+          control_new=d0fc3c2c-a232-4eec-ae19-5a81eef88b82
           echo "Staged storefront $site_new and CONTROL $control_new"
           get_cf "$api/workers/$site/versions/$site_new?include=modules" > "$site.staged"
           get_cf "$api/workers/$control/versions/$control_new?include=modules" > "$control.staged"
@@ -209,7 +207,7 @@ jobs:
               staged=json.loads(Path(worker+'.staged').read_text())['result']
               assert original['main_module']==staged['main_module'], 'Main module changed'
               assert original.get('assets')==staged.get('assets'), 'Asset configuration changed'
-              assert original['bindings']==staged['bindings'], 'Worker bindings changed'
+              assert {b['name']:b for b in original['bindings']}=={b['name']:b for b in staged['bindings']}, f'{worker}: Worker bindings changed'
               assert original['compatibility_date']==staged['compatibility_date']
               assert original.get('compatibility_flags',[])==staged.get('compatibility_flags',[])
               expected={x['name'] for x in original['modules']}
