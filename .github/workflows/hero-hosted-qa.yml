@@ -12,7 +12,7 @@ jobs:
       QA_TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
       QA_ACCOUNT: ${{ vars.WOODELA_DESIGN_QA_ACCOUNT_ID }}
     steps:
-      - name: Stage a zero-traffic QA version and run a read-only fixture on Cloudflare
+      - name: Test a temporary QA deployment and automatically restore its prior version
         shell: bash
         run: |
           set -euo pipefail
@@ -22,7 +22,21 @@ jobs:
           active=c874c099-e59c-4e38-92ec-d7751119e7bf
           api="https://api.cloudflare.com/client/v4/accounts/$QA_ACCOUNT/workers"
           scratch="$(mktemp -d)"
-          trap 'rm -rf "$scratch"' EXIT
+          switched=0
+          restore_qa() {
+            local prior_code=$?
+            if [ "$switched" -eq 1 ]; then
+              if ! curl -fsS --max-time 25 -X POST -H "Authorization: Bearer $QA_TOKEN" -H 'Content-Type: application/json' --data-binary @rollback.json "$api/scripts/$worker/deployments" | jq -e '.success' >/dev/null ||
+                 ! deployment | jq -c '.versions' | cmp - before-versions.json; then
+                echo 'QA restoration could not be verified'
+                exit 2
+              fi
+              echo 'Previous QA deployment restored and verified'
+            fi
+            rm -rf "$scratch"
+            exit "$prior_code"
+          }
+          trap restore_qa EXIT
           cd "$scratch"
           read_cf() { curl -fsS --max-time 30 -H "Authorization: Bearer $QA_TOKEN" "$1"; }
           deployment() {
@@ -30,6 +44,8 @@ jobs:
               jq -ec --arg v "$active" '.result.deployments[0] | select((.versions | map(select(.percentage>0)) | map(.version_id)) == [$v]) | {id,versions}'
           }
           deployment > before.json
+          jq -c '.versions' before.json > before-versions.json
+          jq '{strategy:"percentage",versions}' before.json > rollback.json
           read_cf "$api/workers/$worker/versions/$active?include=modules" > exact.json
           jq -e --arg v "$active" '.success and .result.id==$v and .result.main_module=="worker.mjs"' exact.json >/dev/null
           cat > patch.py <<'PYTHON'
@@ -173,7 +189,14 @@ jobs:
           version="$(jq -er '.result.id | select(test("^[a-f0-9-]{36}$"))' staged.json)"
           echo "QA version staged at zero traffic: $version"
           deployment | cmp - before.json
-          url="https://${version:0:8}-$worker.homenova063.workers.dev/__woodela-qa-design-fixture"
+          jq -n --arg v "$version" '{strategy:"percentage",versions:[{version_id:$v,percentage:100}]}' > candidate-deployment.json
+          switched=1
+          code="$(curl -sS --max-time 25 -w '%{http_code}' -o qa-activation.json -X POST -H "Authorization: Bearer $QA_TOKEN" -H 'Content-Type: application/json' --data-binary @candidate-deployment.json "$api/scripts/$worker/deployments")"
+          if [ "$code" != 200 ] || ! jq -e '.success' qa-activation.json >/dev/null; then
+            echo "QA activation returned HTTP $code"; jq -c '[.errors[]?|.code]' qa-activation.json
+            exit 1
+          fi
+          url="https://$worker.homenova063.workers.dev/__woodela-qa-design-fixture"
           confirmed=0
           for attempt in 1 2 3 4; do
             http="$(curl -sS --max-time 15 -w '%{http_code}' -o fixture.json -H "X-Woodela-QA-Fixture: $challenge" "$url")" || http=000
@@ -181,5 +204,4 @@ jobs:
             sleep 3
           done
           echo "Hosted fixture HTTP $http; assertions passed: $confirmed"
-          deployment | cmp - before.json
           test "$confirmed" -eq 1
