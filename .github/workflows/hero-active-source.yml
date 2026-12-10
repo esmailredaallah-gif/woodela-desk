@@ -57,9 +57,10 @@ jobs:
             version="$(jq -er '.versions | map(select(.percentage==100)) | select(length==1) | .[0].version_id' "$work/data/$worker-deployment.json")"
             curl -fsS --max-time 20 -H "Authorization: Bearer $token" "$base/versions/$version" > "$work/data/$worker-version.json"
             jq -e '.success' "$work/data/$worker-version.json" >/dev/null
-            code="$(curl -sS --max-time 25 -w '%{http_code}' -D "$work/data/$worker-content-headers.txt" -o "$work/data/$worker-source" -H "Authorization: Bearer $token" "$base")"
-            echo "$worker: active version metadata verified, source HTTP $code"
-            if [ "$code" != 200 ]; then rm -f "$work/data/$worker-source"; fi
+            local exact="https://api.cloudflare.com/client/v4/accounts/$account/workers/workers/$worker/versions/$version?include=modules"
+            curl -fsS --max-time 35 -H "Authorization: Bearer $token" "$exact" > "$work/data/$worker-exact.json"
+            jq -e --arg version "$version" '.success and .result.id==$version and (.result.modules|length)>0' "$work/data/$worker-exact.json" >/dev/null
+            echo "$worker: modules verified for its exact active version"
           }
           inspect "$QA_TOKEN" "$QA_ACCOUNT" woodela-control-qa-standalone
           for worker in woodela-production woodela-control woodela-owner-orders-reader; do
