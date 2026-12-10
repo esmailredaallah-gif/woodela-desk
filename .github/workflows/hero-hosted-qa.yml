@@ -1,0 +1,185 @@
+name: Verify homepage image on hosted design QA
+on:
+  push:
+    branches: [audit/hero-worker-version-preflight]
+    paths: [.github/workflows/hero-hosted-qa.yml]
+permissions: {}
+jobs:
+  qa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      QA_TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
+      QA_ACCOUNT: ${{ vars.WOODELA_DESIGN_QA_ACCOUNT_ID }}
+    steps:
+      - name: Stage a zero-traffic QA version and run a read-only fixture on Cloudflare
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$QA_ACCOUNT" == bf8c8e48549926bfe1c78eb58241574e ]]
+          worker=woodela-control-qa-standalone
+          active=c874c099-e59c-4e38-92ec-d7751119e7bf
+          api="https://api.cloudflare.com/client/v4/accounts/$QA_ACCOUNT/workers"
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          cd "$scratch"
+          read_cf() { curl -fsS --max-time 30 -H "Authorization: Bearer $QA_TOKEN" "$1"; }
+          deployment() {
+            read_cf "$api/scripts/$worker/deployments" |
+              jq -ec --arg v "$active" '.result.deployments[0] | select((.versions | map(select(.percentage>0)) | map(.version_id)) == [$v]) | {id,versions}'
+          }
+          deployment > before.json
+          read_cf "$api/workers/$worker/versions/$active?include=modules" > exact.json
+          jq -e --arg v "$active" '.success and .result.id==$v and .result.main_module=="worker.mjs"' exact.json >/dev/null
+          cat > patch.py <<'PYTHON'
+          import base64, hashlib, json, re, sys
+          from pathlib import Path
+          
+          def once(body, old, new):
+              if body.count(old) != 1:
+                  raise ValueError(f'Unexpected source shape: {old[:65]}')
+              return body.replace(old,new,1)
+          
+          def edit_ui(body):
+              pattern=r'("/admin/app.js": \["text/javascript; charset=utf-8", ")([A-Za-z0-9+/=]+)("\])'
+              match=re.search(pattern,body)
+              if not match:
+                  raise ValueError('Missing embedded editor')
+              app=base64.b64decode(match[2]).decode()
+              start=app.index('        <section><h3>البنر المنشور')
+              end=app.index('\n      </div>',start)
+              app=app[:start]+'''        <section><h3>صورة الواجهة الرئيسية المنشورة</h3>${imagePreview(published.heroImage??baseline?.heroImage,'صورة الواجهة الرئيسية المنشورة')}</section>
+                  <section><h3>البنر الإضافي المنشور</h3>${imagePreview(published.bannerImage,'صورة البنر الإضافي المنشور')}
+                    <p>${h(published.banner??'لا توجد رسالة بنر مخصصة.')}</p></section>'''+app[end:]
+              app=once(app,"${uploadField('صورة البنر','bannerImage')}",'''${uploadField('صورة الواجهة الرئيسية','heroImage')}
+                  ${draft.heroImage||published.heroImage?'<label><input type="checkbox" name="clearHero">استعادة صورة الواجهة الأصلية</label>':''}
+                  ${uploadField('صورة البنر الإضافي','bannerImage')}''')
+              app=once(app,"['bannerImage','clearBanner']","['bannerImage','clearBanner'],['heroImage','clearHero']")
+              app=once(app,"design[name]=await upload(data.get(name),data.has(clear)?'':draft[name],'production-catalog-image');","""const file=data.get(name);
+                if(name==='heroImage'&&file?.size&&data.has(clear)) throw new Error('اختر صورة جديدة أو استعادة الصورة الأصلية.');
+                design[name]=await upload(file,data.has(clear)?'':draft[name],'production-catalog-image');""")
+              app=once(app,"if(!hasChanges(design)) throw","if(!hasChanges(design)&&!(published.heroImage&&!design.heroImage)) throw")
+              return body[:match.start(2)] + base64.b64encode(app.encode()).decode() + body[match.end(2):]
+          
+          def edit_renderer(body, compiled, qa=False):
+              marker='  if (!home) return html;' if compiled else '  if(!home) return html;'
+              injection=r'''
+            if (design.heroImage && managedImage.test(design.heroImage)) {
+              const hero = `<img src="${escape(design.heroImage)}" alt="الصورة الرئيسية لمتجر WOODELA" fetchpriority="high" decoding="async">`;
+              html = html.replace(/(<figure class="warm-scene">)[\s\S]*?(<\/figure>)/, (_, start, end) => start + hero + end);
+            }'''
+              if qa:
+                  # The isolated QA template has no default hero. Insert a slot only for a configured image.
+                  injection=injection.replace('    html = html.replace(',r'''    if (!html.includes('<figure class="warm-scene">')) {
+                html = html.replace(/(<div class="offer" id="shipping">[\s\S]*?<\/div>)/, '$1<figure class="warm-scene"></figure>');
+              }
+              html = html.replace(''')
+              # Use the renderer's existing escaping helper, which esbuild renamed in the combined QA bundle.
+              if qa:
+                  span=body[body.index('function renderStoreDesign'):][:6500]
+                  names=re.findall(r'\$\{(escape\w*)\(design.intro\)\}',span)
+                  if len(names)!=1:
+                      raise ValueError('Cannot match QA escape helper')
+                  injection=injection.replace('escape(design.heroImage)',names[0]+'(design.heroImage)')
+              return once(body, marker, marker+injection)
+          
+          def patch(worker,name,body):
+              if worker=='woodela-production' and name=='orders-production.js':
+                  return edit_renderer(body,True)
+              if worker=='woodela-control' and name=='store-design.mjs':
+                  return edit_renderer(once(body,"['logo','bannerImage']","['logo','bannerImage','heroImage']"),False)
+              if worker=='woodela-control' and name=='design-bridge.mjs':
+                  # An explicit restoration may be the only difference from the published design.
+                  body=once(body,'!hasOverrides(draft)||equal(draft,published)','(!hasOverrides(draft)&&!published.heroImage)||equal(draft,published)')
+                  return once(body,'!hasOverrides(next)||equal(next,published)','(!hasOverrides(next)&&!published.heroImage)||equal(next,published)')
+              if worker=='woodela-control' and name=='woodela-control.mjs':
+                  return edit_ui(body)
+              if worker=='woodela-control-qa-standalone' and name=='worker.mjs':
+                  body=once(body,'["logo", "bannerImage"]','["logo", "bannerImage", "heroImage"]')
+                  body=edit_renderer(body,True,True)
+                  body=once(body,'|| !designHasOverrides(next))','|| (!designHasOverrides(next) && !published?.heroImage))')
+                  body=once(body,'!Object.keys(valid).length || JSON.stringify(valid)', '(!Object.keys(valid).length && !state.published.heroImage) || JSON.stringify(valid)')
+                  return edit_ui(body)
+              return body
+          
+          if __name__=='__main__':
+              worker,source,out=sys.argv[1:]
+              d=json.loads(Path(source).read_text())['result']
+              expected={'woodela-control-qa-standalone':1,'woodela-production':1,'woodela-control':3}[worker]
+              result=Path(out)
+              result.mkdir(parents=True,exist_ok=True)
+              changed=set()
+              for module in d['modules']:
+                  name=module['name']
+                  if not re.fullmatch(r'[A-Za-z0-9_.-]+',name):
+                      raise ValueError('Unsupported module name')
+                  source=base64.b64decode(module['content_base64'],validate=True)
+                  patched=patch(worker,name,source.decode()).encode()
+                  if patched!=source: changed.add(name)
+                  (result/name).write_bytes(patched)
+              if len(changed)!=expected: raise ValueError(f'Unexpected modified modules: {changed}')
+              print(worker, 'changed modules:', ', '.join(sorted(changed)))
+          PYTHON
+          python patch.py "$worker" exact.json candidate
+          node --check candidate/worker.mjs
+          challenge="$(openssl rand -hex 32)"
+          echo "::add-mask::$challenge"
+          proof_digest="$(printf %s "$challenge" | sha256sum | cut -d' ' -f1)"
+          deadline="$(($(date +%s)+600))"
+          python - "$proof_digest" "$deadline" <<'PYTHON'
+          from pathlib import Path
+          import base64, json, sys
+          path=Path('candidate/worker.mjs')
+          code=path.read_text()
+          marker='var cloudflare_host_default = {\n  async fetch(request, env, ctx) {\n'
+          assert code.count(marker)==1
+          probe=r'''
+              if (new URL(request.url).pathname === "/__woodela-qa-design-fixture") {
+                const proof = request.headers.get("X-Woodela-QA-Fixture") ?? "";
+                const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(proof)))].map(x=>x.toString(16).padStart(2,"0")).join("");
+                if (request.method !== "GET" || Date.now() > __DEADLINE__ || digest !== "__DIGEST__") return new Response(null,{status:404});
+                const base = '<html><head></head><body><div class="offer" id="shipping">Shipping</div><figure class="warm-scene"><img src="/old.webp" srcset="/old-small.webp 320w"><figcaption>Old</figcaption></figure></body></html>';
+                const hero = "/assets/managed/" + "a".repeat(64) + ".webp";
+                const banner = "/assets/managed/" + "b".repeat(64) + ".webp";
+                const validationDb={prepare(){return {bind(){return {first:async()=>({ok:true})}}}}};
+                const draft=await validateDesign(validationDb,{heroImage:hero,bannerImage:banner});
+                const view=renderStoreDesign(base,draft,{home:true});
+                const restore=renderStoreDesign(base,{bannerImage:banner},{home:true});
+                const htmlOK=view.indexOf(banner)<view.indexOf('id="shipping"') && view.indexOf(hero)>view.indexOf('id="shipping"') && !view.includes("/old.webp");
+                const originalOK=restore.includes("/old.webp") && !restore.includes(hero) && restore.includes(banner);
+                return Response.json({htmlOK,originalOK,validated:draft.heroImage===hero, editor:"heroImage"}, {headers:{"Cache-Control":"no-store","X-Robots-Tag":"noindex"}});
+              }
+          '''
+          code=code.replace(marker,marker+probe.replace('__DIGEST__',sys.argv[1]).replace('__DEADLINE__',str(int(sys.argv[2])*1000)),1)
+          path.write_text(code)
+          version=json.loads(Path('exact.json').read_text())['result']
+          modules=version['modules']
+          assert len(modules)==1 and modules[0]['name']=='worker.mjs'
+          request={k:version[k] for k in ('main_module','compatibility_date','compatibility_flags','usage_model','limits','placement') if k in version}
+          request['bindings']=[{'name':x['name'],'type':'inherit','version_id':version['id']} for x in version['bindings']]
+          request['modules']=[{'name':'worker.mjs','content_type':'application/javascript+module','content_base64':base64.b64encode(path.read_bytes()).decode()}]
+          request['annotations']={'workers/message':'WOODELA design QA read-only fixture, zero traffic'}
+          Path('upload.json').write_text(json.dumps(request))
+          PYTHON
+          node --check candidate/worker.mjs
+          deployment | cmp - before.json
+          http="$(curl -sS --max-time 45 -w '%{http_code}' -o staged.json -X POST \
+            -H "Authorization: Bearer $QA_TOKEN" -H 'Content-Type: application/json' \
+            --data-binary @upload.json "$api/workers/$worker/versions")"
+          if [[ "$http" != 2* ]] || ! jq -e '.success' staged.json >/dev/null; then
+            echo "Cloudflare staging HTTP $http"; jq -c '[.errors[]?|.code]' staged.json; exit 1
+          fi
+          version="$(jq -er '.result.id | select(test("^[a-f0-9-]{36}$"))' staged.json)"
+          echo "QA version staged at zero traffic: $version"
+          deployment | cmp - before.json
+          url="https://${version:0:8}-$worker.homenova063.workers.dev/__woodela-qa-design-fixture"
+          confirmed=0
+          for attempt in 1 2 3 4; do
+            http="$(curl -sS --max-time 15 -w '%{http_code}' -o fixture.json -H "X-Woodela-QA-Fixture: $challenge" "$url")" || http=000
+            if [ "$http" = 200 ] && jq -e '.htmlOK and .originalOK and .validated and .editor=="heroImage"' fixture.json >/dev/null; then confirmed=1; break; fi
+            sleep 3
+          done
+          echo "Hosted fixture HTTP $http; assertions passed: $confirmed"
+          deployment | cmp - before.json
+          test "$confirmed" -eq 1
