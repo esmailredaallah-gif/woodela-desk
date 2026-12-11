@@ -96,9 +96,12 @@ export function preserveProductCampaign(html, searchParams) {
 export function renderCatalogDetail(html,product) {
   const image='https://woodela.com'+product.image;
   const canonical='https://woodela.com/products/'+product.id+'.html';
-  const availability=product.stock===null?null:'https://schema.org/'+(product.stock===0?'OutOfStock':'InStock');
+  // A null stock value is continuous sale. Checkout only limits finite stock.
+  const availability=product.stock===0?'https://schema.org/OutOfStock':'https://schema.org/InStock';
+  const returnPolicy={'@type':'MerchantReturnPolicy',applicableCountry:'EG',
+    returnPolicyCategory:'https://schema.org/MerchantReturnFiniteReturnWindow',merchantReturnDays:14};
   if(!html) {
-    const offer={'@type':'Offer',price:product.price,priceCurrency:'EGP',url:canonical,...(availability?{availability}:{})};
+    const offer={'@type':'Offer',price:product.price,priceCurrency:'EGP',url:canonical,availability,hasMerchantReturnPolicy:returnPolicy};
     const schema={'@context':'https://schema.org','@type':'Product',sku:product.id,name:product.name,
       description:product.description,image:[image],offers:offer};
     return `<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -125,7 +128,8 @@ export function renderCatalogDetail(html,product) {
       const originalImages=[schema.image].flat().filter(Boolean);
       schema.image=[image,...originalImages.slice(1).filter(url=>url!==image)];
       schema.name=product.name;schema.description=product.description;schema.offers.price=product.price;
-      if(availability) schema.offers.availability=availability;
+      schema.offers.availability=availability;
+      schema.offers.hasMerchantReturnPolicy=returnPolicy;
       return start+jsonScript(schema)+end;
     })
     .replace(/<a class="buy"[^>]*>[^<]*<\/a>/g,markup=>product.stock===0?'<span>نفد المخزون</span>':markup);
