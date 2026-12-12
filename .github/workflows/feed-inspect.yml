@@ -1,0 +1,91 @@
+name: WOODELA feed inspect
+on:
+  push:
+    branches: [audit/meta-feed-reference-1212]
+    paths: [.github/workflows/feed-inspect.yml]
+permissions: {}
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Feed only
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+        run: |
+          python3 - <<'PYTHON'
+          import base64, hashlib, json, os, pathlib, re, subprocess, tempfile
+          import urllib.request, urllib.error, shutil
+          from uuid import UUID
+
+          API = 'https://api.cloudflare.com/client/v4/accounts/3933fe1ee8011f69a4c52e28d0398002/workers'
+          S = '/scripts/woodela-production'
+          W = '/workers/woodela-production'
+          BASE = '53f7b19c-f462-40f7-b3c2-f89257f23031'
+          OLD = '186d6e86bec55994109ebab22f497310364335e788bb5bab223b19cf650ad9db'
+          NEW = '4299a43dddae90fc6377796b434f87b8fe906a59f4c21ab71ed5833f1332e9c7'
+          MAIN = 'orders-production.js'
+          sha = lambda b: hashlib.sha256(b).hexdigest()
+          stage = 'preflight'
+
+          def need(ok):
+              if not ok:
+                  raise RuntimeError()
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          def cf(path, data=None, content_type=None):
+              allowed_get = path in {S+'/deployments', S+'/versions', W, S+'/settings'} or bool(re.fullmatch(re.escape(W)+r'/versions/[a-f0-9-]{36}\?include=modules',path))
+              need((data is None and allowed_get) or (data is not None and path == S+'/versions?bindings_inherit=strict'))
+              h = {'Authorization': 'Bearer ' + token, 'Accept': 'application/json'}
+              if content_type:
+                  h['Content-Type'] = content_type
+              req = urllib.request.Request(API + path, data=data, headers=h)
+              with urllib.request.build_opener(NoRedirect).open(req, timeout=25) as response:
+                  payload=json.load(response)
+              need(payload['success'] is True)
+              return payload['result']
+
+          def live():
+              return cf(S + '/deployments')['deployments'][0]
+
+          def previews_closed():
+              need(cf(W)['subdomain']['previews_enabled'] is False)
+
+          def version(i):
+              obj=cf(W + '/versions/' + str(UUID(i)) + '?include=modules')
+              need(obj['id']==i and obj['main_module']==MAIN)
+              return obj
+
+          def modules(v, main_hash):
+              # Cloudflare returns the exact same Static Assets _headers entry twice.
+              # Pin the count, names, MIME types and digests before collapsing the
+              # identical entries to one multipart field, as in the baseline upload.
+              from collections import Counter
+              headers=('_headers', 'text/plain', '917f21151a19eaa58d9ba39fd70daeb2c78bcb9e6301fa9fe547434aa9284933')
+              expected=Counter({(MAIN,'application/javascript+module',main_hash):1,headers:2})
+              entries=v['modules']
+              need(isinstance(entries,list) and len(entries)==3)
+              actual=Counter()
+              mods={}
+              for m in entries:
+                  name, typ=m['name'],m['content_type']
+                  data=base64.b64decode(m['content_base64'],validate=True)
+                  actual[(name,typ,sha(data))]+=1
+                  if name in mods:
+                      need(mods[name]==(typ,data))
+                  else:
+                      mods[name]=(typ,data)
+              need(actual==expected)
+              return mods
+
+          OLD=NEW
+          token=os.environ['CF_TOKEN']
+
+          src=modules(version(BASE),OLD)[MAIN][1].decode()
+          print('INFO latest',cf(S+'/versions')['items'][0]['id'])
+          for pattern in [r'export (?:default|\{)[^\n]{0,150}',r'async function readSharedCatalog.{0,60}',r'async fetch\(.{0,85}',r'.{0,35}readSharedCatalog\(.{0,65}']:
+           for m in re.findall(pattern,src)[:6]: print('INFO',m)
+          PYTHON
