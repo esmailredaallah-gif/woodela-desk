@@ -139,16 +139,22 @@ jobs:
           }}""".replace('ENTRY',entry)
           config.update(main_module='bench.mjs',bindings=[dict(type='secret_text',name='KEY',text=key)])
           url='https://'+name+'.homenova063.workers.dev/'
+          import requests
+          session=requests.Session()
           def call(id,after):
            payload=json.dumps(dict(raw=cases[id],products=items,id=id,after=after),ensure_ascii=False).encode()
-           req=u.Request(url,data=payload,headers={'X-Run':key,'Content-Type':'application/json'})
            start=time.perf_counter()
-           with u.build_opener(Block).open(req,timeout=12) as res:
-            out=res.read().decode()
-           return (time.perf_counter()-start)*1000,out
+           res=session.post(url,data=payload,headers={'X-Run':key,'Content-Type':'application/json','User-Agent':'WOODELA-QA/1.0'},timeout=12,allow_redirects=False)
+           ms=(time.perf_counter()-start)*1000
+           if res.status_code!=200:
+            print('INFO status',res.status_code,'CF',res.headers.get('cf-ray'),re.findall(r'error code: [0-9]+',res.text[:600]))
+            if res.status_code in (404,502,503,530):raise u.URLError('waiting')
+            raise RuntimeError('response')
+           return ms,res.content.decode()
           try:
            put(files,config)
            api(path+'/subdomain','POST',b'{"enabled":true,"previews_enabled":false}')
+           assert api(path+'/subdomain')['enabled']
            for i in range(10):
             time.sleep(3)
             try:call('',False);break
