@@ -1,7 +1,7 @@
-name: WOODELA cutover compatibility
+name: WOODELA price source read only
 on:
   push:
-    branches: [ops/cutover-check-1212]
+    branches: [audit/price-source-1212]
     paths: [.github/workflows/cutover-check.yml]
 permissions: {}
 jobs:
@@ -32,8 +32,19 @@ jobs:
               cfg=get(w)
               current=get(w+'/versions/'+ver+'?include=modules')
               assert get(s+'/versions')['items'][0]['id']==ver
-              print('CHECK',name,'previews',cfg['subdomain'].get('previews_enabled'),'bindings',sorted(set(b['type'] for b in current['bindings'])),'modules',len(current['modules']),'assets',list((current.get('assets') or {}).keys()))
-              print('CHECK compatibility',name,'dynamic config keys',sorted(current.keys()))
               mods=[base64.b64decode(m['content_base64']) for m in current['modules'] if m['name']==current['main_module']]
-              print('CHECK',name,'worker metadata references',mods[0].count(b'RELEASE_METADATA'),'entry',current['main_module'].endswith('.mjs'))
           PY
+              import hashlib,re
+              expected={'woodela-production':'8d0e9462-ef2d-4d2b-bf29-9c11ee69a699','woodela-control':'b8fbe7c2-fe04-42cc-9f59-9ee7a215357c'}
+              assert ver==expected[name] and len(mods)==1
+              print('AUDIT',name,ver,'traffic 100%, retrievable, latest, entry SHA256',hashlib.sha256(mods[0]).hexdigest())
+              assert get(s+'/versions/'+ver)['id']==ver
+              assert get(s+'/deployments')['deployments'][0]['versions']==active
+              print('AUDIT rollback reference confirmed',name,'assets',bool(current.get('assets')),'bindings',sorted(set(b['type'] for b in current['bindings'])))
+              if name=='woodela-production':
+                  src=mods[0].decode()
+                  for key in ['readSharedCatalog','renderCatalogDetail','wdOriginalDetail','renderSharedCatalog','renderCardPrices','related-card','featured-price','qaUnitPrice','studioPage','detail-purchase-price','applyStudio','unitPrice','renderStoreDesign']:
+                      print('AUDIT occurrences',key,src.count(key))
+                  for line in src.splitlines():
+                      if len(line)<450 and re.search(r'\b(renderCatalogDetail|renderSharedCatalog|readSharedCatalog|studioPage|applyStudio|wdOriginalDetail|qaUnitPrice|renderStoreDesign)\(',line):
+                          print('AUDIT call',re.sub(r"""['"`][^'"`]*['"`]|[a-zA-Z0-9_-]{32,}""","...",line.strip())[:190])
