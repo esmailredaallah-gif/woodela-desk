@@ -98,9 +98,61 @@ jobs:
           need(candidate['annotations']['workers/message']=='WOODELA approved price fix b20592ea')
           need(cf(S,'')['subdomain']['previews_enabled'] is False)
           need(candidate['startup_time_ms']<1000)
-          need(live(S)=={old[S]:100})
-          deploy(S,weights)
-          parity(version(S,new[S]))
+          import requests,decimal
+          session=requests.Session()
+          def page(path,override):
+           headers={'User-Agent':'WOODELA-Storefront-Check/1.0 (+https://woodela.com/)','Cache-Control':'no-cache'}
+           if override:headers['Cloudflare-Workers-Version-Overrides']=S+'="'+new[S]+'"'
+           r=session.get('https://woodela.com/'+path,headers=headers,timeout=12,allow_redirects=False)
+           need(r.status_code==200 and not r.headers.get('cf-mitigated'))
+           return r.content.decode()
+          def products(h):
+           items=json.loads(re.search(r'const PRODUCTS=(\[[^\n]*?\]);',h)[1])
+           need(len(items)==11 and all(re.fullmatch('[a-z0-9-]+',p['id']) and 'cost' not in p and 'unitCostMinor' not in p for p in items))
+           return {p['id']:p['price'] for p in items}
+          def check(override,full):
+           home=page('',override)
+           need(products(home)==prices and len(prices)==11)
+           need(int(re.search(r'featured-price"><strong>(\d+)',home)[1])==prices['breakfast-mosaic'])
+           cards=re.findall(r'<article class="product(?: signature-product)?">.*?</article>',home,re.S)
+           need(len(cards)==11 and {re.search(r'href="/products/([\w-]+)\.html"',c)[1]:int(re.search(r'class="price">(\d+)',c)[1]) for c in cards}==prices)
+           need('function totals(){let subtotal=PRODUCTS.reduce((sum,p)=>sum+p.price*(cart[p.id]||0),0)' in home)
+           count=0
+           for sku in prices if full else ['metal-duo']:
+            h=page('products/'+sku+'.html',override)
+            need(int(re.search(r'class="price">(\d+)',h)[1])==prices[sku]==int(re.search(r'class="detail-purchase-price">(\d+)',h)[1]))
+            need(json.loads(re.search(r'<script type="application/ld\+json">([^<]+)',h)[1])['offers']['price']==prices[sku])
+            related=re.findall(r'class="related-card" href="/products/([\w-]+)\.html">.*?<strong>(\d+) جنيه',h,re.S)
+            need(len(related)==3 and all(prices[k]==int(n) for k,n in related))
+            count+=len(related)
+           print('PASS home, hero, cart source, detail, schema, related',count,'override',override,flush=True)
+          need(live(S)==weights)
+          prices=products(page('',False))
+          feed=list(csv.DictReader(io.StringIO(page('meta-catalog.csv',False))))
+          need(len(feed)==11 and {r['id']:decimal.Decimal(r['price'].split()[0]) for r in feed}==prices)
+          check(True,False)
           need(live(S)==weights and get_settings(S)==settings)
-          print('PASS zero',live(S))
+          parity(version(S,new[S]))
+          try:
+           deploy(S,{new[S]:100})
+           print('LIVE',live(S),flush=True)
+           for i in range(4):
+            try:
+             check(False,True)
+             break
+            except Exception:
+             if i==3:raise
+             time.sleep(4)
+           need(live(S)=={new[S]:100})
+           parity(version(S,new[S]))
+           print('PASS active',new[S])
+          except BaseException:
+           for i in range(4):
+            try:
+             now=live(S)
+             need(set(now)<={old[S],new[S]})
+             if now!={old[S]:100}:deploy(S,{old[S]:100})
+             print('RESTORED',live(S));break
+            except Exception:time.sleep(3)
+           raise
           PY
