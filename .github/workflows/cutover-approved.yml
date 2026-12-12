@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Inspect pinned deployment metadata only
+      - name: Resume pinned versions with guarded rollback
         env:
           TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
         run: |
@@ -24,9 +24,58 @@ jobs:
           exec(open('.github/woodela/cutover.py').read().split('def main():')[0])
           new.update(staged)
           new[C]='b8fbe7c2-fe04-42cc-9f59-9ee7a215357c'
-          for n in old:
-           print(n,live(n),cf(n,'versions')['items'][0]['id'])
-           for d in [version(n,old[n]),version(n,new[n]),get_settings(n)]:
-            a=d.get('annotations') or {}
-            print('metadata',sorted(a),[k for k,v in a.items() if v=='Approved CONTROL studio release a3b95af'],hashlib.sha256(json.dumps(a,sort_keys=True).encode()).hexdigest()[:16])
+          def main():
+           global stage
+           stage='pinned references and metadata'
+           settings={}
+           for n in old:
+            need(live(n)=={old[n]:100} and cf(n,'versions')['items'][0]['id']==new[n])
+            need(cf(n,'')['subdomain']['previews_enabled'] is False)
+            settings[n]=get_settings(n)
+            a=settings[n]['annotations']
+            need(a==version(n,new[n])['annotations'] and a['workers/message']=='Approved CONTROL studio release a3b95af')
+            need(hashlib.sha256(json.dumps(a,sort_keys=True).encode()).hexdigest()[:16]=='91d74cc575a5eae0')
+           stage='capture current public comparison'
+           before=screen()
+           for n in old:
+            stage='zero '+n
+            need(live(n)=={old[n]:100} and get_settings(n)==settings[n])
+            touched.append(n)
+            deploy(n,{old[n]:100,new[n]:0})
+           stage='zero proof'
+           probe(True)
+           need(screen(True)==before)
+           print('PASS targeted zero traffic, cart scripts, login and feed',flush=True)
+           for n in old:
+            stage='activate '+n
+            need(live(n)=={old[n]:100,new[n]:0} and get_settings(n)==settings[n])
+            deploy(n,{new[n]:100})
+            stage='verify '+n
+            if n==S:probe(False)
+            need(screen()==before)
+            print('PASS active',n,new[n],flush=True)
+           for n in old:
+            need(live(n)=={new[n]:100} and get_settings(n)==settings[n])
+            print('PASS final 100%',n,new[n])
+           print('PASS cutover complete',flush=True)
+          def interrupt(*a):raise InterruptedError()
+          signal.signal(signal.SIGTERM,interrupt)
+          try:main()
+          except BaseException as e:
+           print('STOP',stage,type(e).__name__,getattr(e,'code',0),flush=True)
+           if isinstance(e,urllib.error.HTTPError):
+            try:
+             for x in json.loads(e.read(8192)).get('errors',[]):
+              if type(x.get('code')) is int:print('CF code',x['code'])
+            except Exception:pass
+           for n in reversed(touched):
+            for attempt in range(3):
+             try:
+              current=live(n)
+              need(set(current)<={old[n],new[n]})
+              if current!={old[n]:100}:deploy(n,{old[n]:100})
+              print('PASS restored',n,flush=True);break
+             except Exception:time.sleep(1)
+            else:print('FAIL rollback check',n,flush=True)
+           sys.exit(1)
           PY
