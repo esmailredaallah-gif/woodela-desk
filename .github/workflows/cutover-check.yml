@@ -10,48 +10,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
-      - name: Check rollback and version compatibility only
-        env:
-          TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
-        run: |
-          python3 - <<'PY'
-          import base64,json,os,urllib.request as u,urllib.error
-          class Block(u.HTTPRedirectHandler):
-              def redirect_request(self,*args):return None
-          def get(p):
-              req=u.Request('https://api.cloudflare.com/client/v4/accounts/3933fe1ee8011f69a4c52e28d0398002/workers/'+p,headers={'Authorization':'Bearer '+os.environ['TOKEN'].strip()})
-              try:
-                  with u.build_opener(Block).open(req,timeout=15) as r:return json.load(r)['result']
-              except urllib.error.HTTPError as e:raise SystemExit('STOP status '+str(e.code))
-          for name in ['woodela-production','woodela-control']:
-              s='scripts/'+name
-              w='workers/'+name
-              active=get(s+'/deployments')['deployments'][0]['versions']
-              assert len(active)==1 and active[0]['percentage']==100
-              ver=active[0]['version_id']
-              cfg=get(w)
-              current=get(w+'/versions/'+ver+'?include=modules')
-              assert get(s+'/versions')['items'][0]['id']==ver
-              mods=[base64.b64decode(m['content_base64']) for m in current['modules'] if m['name']==current['main_module']]
-              import hashlib,re
-              expected={'woodela-production':'8d0e9462-ef2d-4d2b-bf29-9c11ee69a699','woodela-control':'b8fbe7c2-fe04-42cc-9f59-9ee7a215357c'}
-              assert ver==expected[name] and len(mods)==1
-              print('AUDIT',name,ver,'traffic 100%, retrievable, latest, entry SHA256',hashlib.sha256(mods[0]).hexdigest())
-              assert get(s+'/versions/'+ver)['id']==ver
-              assert get(s+'/deployments')['deployments'][0]['versions']==active
-              print('AUDIT rollback reference confirmed',name,'assets',bool(current.get('assets')),'bindings',sorted(set(b['type'] for b in current['bindings'])))
-              if name=='woodela-production':
-                  src=mods[0].decode()
-                  for line in src.splitlines():
-                      if len(line)<480 and re.search(r'pricedCatalogItem|wdOriginalCatalog|renderCards\(|renderCatalogDetail\(|renderSharedCatalog\(|^export |^import |^var .*default =|function studioDetail|function embeddedCatalog|\bconst page=',line):
-                          print('INFO',re.sub(r"""['"`][^'"`]*['"`]|[a-zA-Z0-9_-]{32,}""","...",line.strip())[:250])
-          PY
       - name: Read QA plan
         env:
           QA: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
         run: |
           python3 - <<'PY'
           import urllib.request as u,urllib.error,os,json
+          if not os.environ["QA"].strip():raise SystemExit("FAIL absent")
+          try:print("INFO status",json.load(u.urlopen(u.Request("https://api.cloudflare.com/client/v4/user/tokens/verify",headers={"Authorization":"Bearer "+os.environ["QA"].strip()})))["result"]["status"])
+          except urllib.error.HTTPError as e:print("INFO verify",e.code)
           for p in ['workers/subdomain','workers/account-settings','subscriptions','workers/scripts']:
               try:
                   d=json.load(u.urlopen(u.Request('https://api.cloudflare.com/client/v4/accounts/bf8c8e48549926bfe1c78eb58241574e/'+p,headers={'Authorization':'Bearer '+os.environ['QA'].strip()})))['result']
