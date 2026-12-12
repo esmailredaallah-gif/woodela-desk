@@ -1,0 +1,17 @@
+name: WOODELA feed rollback reference
+on:
+  push:
+    branches: [audit/meta-feed-reference-1212]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Identify active deployment without changing traffic
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+        run: |
+          set -eu
+          test -n "$CF_TOKEN" || { echo "Deployment credential unavailable"; exit 1; }
+          curl -fsS -H "Authorization: Bearer $CF_TOKEN" https://api.cloudflare.com/client/v4/accounts/3933fe1ee8011f69a4c52e28d0398002/workers/scripts/woodela-production/deployments | jq -e '.result.deployments[0] | {id,versions}' | tee -a "$GITHUB_STEP_SUMMARY"
