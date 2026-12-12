@@ -73,14 +73,19 @@ def probe(override):
   if '/products/tissues.html' in html and 'const PRODUCTS=' not in html:return
   time.sleep(3)
  raise ValueError()
+staged={S:'8d0e9462-ef2d-4d2b-bf29-9c11ee69a699'}
+def get_settings(n):
+ cfg=cf(n,'settings')
+ cfg['bindings']=sorted(cfg['bindings'],key=lambda b:b['name'])
+ return cfg
 def main():
  global stage
  stage='active references'
  versions={};settings={};source=Path('source');source.mkdir()
  for n in old:
-  need(live(n)=={old[n]:100} and cf(n,'versions')['items'][0]['id']==old[n])
+  need(live(n)=={old[n]:100} and cf(n,'versions')['items'][0]['id']==staged.get(n,old[n]))
   need(cf(n,'')['subdomain']['previews_enabled'] is False)
-  settings[n]=cf(n,'settings');versions[n]=version(n,old[n])
+  settings[n]=get_settings(n);versions[n]=version(n,old[n])
   for key,(_,data) in modules(versions[n]).items():
    if key in ['woodela-control.mjs','design-bridge.mjs','shared-catalog.mjs','store-design.mjs','orders-production.js']:
     need(not (source/key).exists());(source/key).write_bytes(data)
@@ -101,14 +106,24 @@ def main():
   v=versions[n];mods=modules(v)
   for k in manifest[n]:
    mods[k]=(mods.get(k,('application/javascript+module',))[0],(Path('out')/k).read_bytes())
-  need(live(n)=={old[n]:100} and cf(n,'settings')==settings[n] and cf(n,'versions')['items'][0]['id']==old[n])
-  new[n]=upload(n,v,mods)
+  need(live(n)=={old[n]:100} and get_settings(n)==settings[n] and cf(n,'versions')['items'][0]['id']==staged.get(n,old[n]))
+  new[n]=staged[n] if n in staged else upload(n,v,mods)
   print('CHECK staged',n,new[n],flush=True)
   stage='readback '+n
   candidate=version(n,new[n])
-  need(modules(candidate)==mods and normalized(v)==normalized(candidate))
+  stage='module equality '+n
+  need(modules(candidate)==mods)
+  stage='configuration parity '+n
+  a,b2=normalized(v),normalized(candidate)
+  print('CHECK configuration keys changed',[k for k in set(a)|set(b2) if a.get(k)!=b2.get(k)])
+  need(a==b2)
+  stage='startup '+n
+  print('CHECK startup ms',v['startup_time_ms'],candidate['startup_time_ms'])
   need(candidate['startup_time_ms']<1000 and candidate['startup_time_ms']<=v['startup_time_ms']+5)
-  need(cf(n,'settings')==settings[n] and live(n)=={old[n]:100})
+  stage='active settings '+n
+  cfg=get_settings(n)
+  print('CHECK settings delta',[k for k in set(cfg)|set(settings[n]) if cfg.get(k)!=settings[n].get(k)])
+  need(cfg==settings[n] and live(n)=={old[n]:100})
   print('PASS exact modules, bindings and startup',n,flush=True)
  for n in old:
   stage='zero '+n
@@ -121,7 +136,7 @@ def main():
  print('PASS targeted zero traffic, cart scripts, login and feed',flush=True)
  for n in old:
   stage='activate '+n
-  need(live(n)=={old[n]:100,new[n]:0} and cf(n,'settings')==settings[n])
+  need(live(n)=={old[n]:100,new[n]:0} and get_settings(n)==settings[n])
   deploy(n,{new[n]:100})
   stage='verify '+n
   if n==S:probe(False)
