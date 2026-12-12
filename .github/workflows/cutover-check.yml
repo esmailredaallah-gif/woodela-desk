@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
-      - name: Reconstitute
+      - name: Activate
         env:
           TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
         run: |
@@ -88,160 +88,19 @@ jobs:
            need(set(m)==set(orig) and all(m[k]==orig[k] for k in orig if k!=entry))
            need(normalized(candidate)==normalized(v))
            print('PASS exact entry, other modules and configuration',target,flush=True)
-          need(live(S)=={old[S]:100} and cf(S,"versions")["items"][0]["id"]==old[S])
-          mods=[orig[entry][1]]
-          if True:
-                  src=mods[0].decode()
-                  assert 'function renderCardPrices' not in src
-                  before='return wdFont(wdOriginalCatalog(...args));'
-                  detail='match ? renderCatalogDetail(raw, item) : sitemap'
-                  assert src.count(before)==src.count(detail)==1
-                  src=src.replace(before,'return wdFont(renderCardPrices(wdOriginalCatalog(...args),args[1].map(pricedCatalogItem)));').replace(detail,'match ? renderCardPrices(renderCatalogDetail(raw, item),products.map(pricedCatalogItem)) : sitemap')
-                  src+='\n'+r"""
-                  // Use the same visible, discount-adjusted rows as the detail page and cart.
-                  function renderCardPrices(html, products) {
-                    const prices = new Map(products.map(p => ['/products/'+p.id+'.html', p.price]));
-                    return html.replace(/<a class="related-card"[^>]*>[^]*?<\/a>|<section [^>]*class="hero featured-hero"[^>]*>[^]*?<\/section>/g, card => {
-                      const featured = card.startsWith('<section');
-                      const link = card.match(/href="(\/products\/[a-z0-9-]+\.html)"/)?.[1];
-                      if (!prices.has(link)) return '';
-                      const slot = featured ? /(<p class="featured-price"><strong>)[^<]*/ : /(<strong>)[^<]*/;
-                      return card.replace(slot, (_, tag) => tag + prices.get(link) + (featured ? '' : ' جنيه'));
-                    });
-                  }
-                  """
-          need(sha(src.encode())==target)
-          import zipfile
-          with zipfile.ZipFile('release.zip','w',compression=zipfile.ZIP_DEFLATED) as z:
-           for k,(_,data) in orig.items():z.writestr('modules/'+k,src.encode() if k==entry else data)
-           z.writestr('manifest.json',json.dumps(dict(entry=entry,sha256=target,rollback=old[S],modules={k:sha(src.encode() if k==entry else orig[k][1]) for k in orig})))
-          Path('release.sha256').write_text(sha(Path('release.zip').read_bytes())+'  release.zip\n')
-          print('PASS saved',target,Path('release.sha256').read_text())
-          PY
-          cat >pub.crt <<'CERT'
-          -----BEGIN CERTIFICATE-----
-          MIIEITCCAomgAwIBAgIUfqjJKYUAj+cjXt6iXtZj+CQWhJwwDQYJKoZIhvcNAQEL
-          BQAwIDEeMBwGA1UEAwwVV09PREVMQS1wcmljZS1yZWxlYXNlMB4XDTI2MTIxMjIw
-          NDEzM1oXDTM2MTIwOTIwNDEzM1owIDEeMBwGA1UEAwwVV09PREVMQS1wcmljZS1y
-          ZWxlYXNlMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAzU21maJ5p9BU
-          reKKwplgWRLSBCOibyXM/IqZ5cu2Q0g+1Bn9gP4sPgYX1dJqZ7R3FFjAtza54S3O
-          HqnXP3FoT/mffBNlAkDXnH4BpF1POZK6y9BhfqsZJYudQc+yUsVO2ouKVSPrbFsn
-          65dgnZqIu/HXrsONlyY/E2UqHRG9Lfhaawov++FgZTKAS/lyDm03y9RObju/j7gn
-          0jR8z6KVp7LfeVKTQK7U3vi2OoyATaMIsk+fMb8mrrzQ8QWE4u9XulKeBYn9qBYH
-          Ve/Cr0/WWRDDh0a8dGDGZg5+c5QF1UZgwEB9J24K5lKu9+II9jiocjHK7jTTI2ty
-          clz0lkWkGfHXYOaTbxtf9zZBrowu/mElobWH49hV/+WClbryuEAFPnxPY575DTn5
-          Nr70NgJgkxLpW+bAA1vM79Kp9WG9aZsHeyiN8LnFXMS66gnf7kfwpIkHpB9Mpd0C
-          CEIbWq54s6jcp0WRyqOcZm/9PV0CI7XRIILJ0GLiuwSTsuIuILqbAgMBAAGjUzBR
-          MB0GA1UdDgQWBBRpGtFDNSNcm0y+BUlT2JF0yy9ewjAfBgNVHSMEGDAWgBRpGtFD
-          NSNcm0y+BUlT2JF0yy9ewjAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA
-          A4IBgQCixK0tmsm0vz751OsqV8BIxEJL4+qzf5wjdpCd2fjqaQ9lqeRKOKZnEBI/
-          r4lb2J2lqo+U1FjXTAHlrjusvXMvla5BFg3pw+Hx2bu5iNbWQ6Af6xYqt1ClXcne
-          io96zMEc+DlrJ1YcW1Kt9IOxudDjcnS/W+Y3eXSamGbh8hncJKq99OzTLOLwQ1On
-          ZdX090iMgoaRHvkr/3AkOHiyhOXsBNRN2lHOgj/lmsPNITCRzcMQHQ/0Z1GuqGr5
-          5s//GMnef9gLDzhDqpuKrIKeX6wuvKi4/pLYTUVGk7+Vq6Kr/wcSr9ECzHXWJOH8
-          HzvxD4TNigYrWt7HiFJlXoa2FFsnw3WdjPBgsiZSMQF1P5S95R+wXuhmrufWmgrF
-          HWz98nhIdSPashLtgX9saDWloj8YkvsOtR5yEGLlMumyRzUvmRwemzuncwro9Ofh
-          u6Xsu+2FGox+CMWpUqCVHqWI9wQsCs8fMUfesS0r6682tg1DXr236H/cEz/yjt1h
-          q8UzBUc=
-          -----END CERTIFICATE-----
-          CERT
-          openssl cms -encrypt -binary -aes256 -in release.zip -outform DER -out release.cms pub.crt
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: price-b20592ea
-          path: |
-            release.cms
-            release.sha256
-          if-no-files-found: error
-          retention-days: 90
-      - name: Stage
-        env:
-          TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
-        run: |
-          python3 - <<'PY'
-          import os,sys,hashlib,base64,urllib.request as u,urllib.error,json,subprocess,uuid,time,csv,io,re,secrets,signal
-          from pathlib import Path
-          S='woodela-production'
-          C='woodela-control'
-          old={S:'645fd6f9-f7cb-426d-a75e-423daf03ea2c',C:'d0fc3c2c-a232-4eec-ae19-5a81eef88b82'}
-          new={}; touched=[]; stage='start'
-          token=os.environ.pop('TOKEN').strip()
-          def need(cond):
-           if not cond:raise ValueError('guard')
-          class Block(u.HTTPRedirectHandler):
-           def redirect_request(self,*args):return None
-          def read(url,h,data=None):
-           h['User-Agent']='WOODELA-Storefront-Check/1.0 (+https://woodela.com/)'
-           with u.build_opener(Block).open(u.Request(url,data=data,headers=h),timeout=20) as r:
-            need(r.status in (200,201) and not r.headers.get('cf-mitigated'))
-            return r.read()
-          def cf(name,op,body=None,mime='application/json'):
-           need(name in old and (body is None or op in ['deployments','versions?bindings_inherit=strict']))
-           p=('workers/' if op.startswith('versions/') or not op else 'scripts/')+name+('/'+op if op else '')
-           r=json.loads(read('https://api.cloudflare.com/client/v4/accounts/3933fe1ee8011f69a4c52e28d0398002/workers/'+p,{'Authorization':'Bearer '+token,'Content-Type':mime},body))
-           need(r['success']);return r['result']
-          def version(n,v):return cf(n,'versions/'+str(uuid.UUID(v))+'?include=modules')
-          def live(n):return {v['version_id']:v['percentage'] for v in cf(n,'deployments')['deployments'][0]['versions']}
-          def modules(v):
-           d={}
-           for m in v['modules']:
-            k=m['name'];need(re.fullmatch('[a-zA-Z0-9_./-]+',k) and '..' not in k)
-            val=m['content_type'],base64.b64decode(m['content_base64'],validate=True)
-            need(k not in d or d[k]==val);d[k]=val
-           return d
-          def normalized(v):
-           ignore={'id','number','author_email','author_id','created_on','modified_on','modules','urls','annotations','startup_time_ms'}
-           d={k:x for k,x in v.items() if k not in ignore}
-           d['bindings']=sorted(d['bindings'],key=lambda b:b['name'])
-           return d
-          def upload(n,v,mods):
-           meta={k:v[k] for k in ('main_module','compatibility_date','compatibility_flags','usage_model','limits','placement','assets','observability') if k in v}
-           meta['bindings']=[b if b['type']=='assets' else {'type':'inherit','name':b['name']} for b in v['bindings']]
-           if 'assets' in v:meta['keep_assets']=True
-           meta['annotations']={'workers/message':'WOODELA approved price fix b20592ea'}
-           sep=secrets.token_hex(18)
-           buf=bytearray()
-           for k,(typ,data) in [('metadata',('application/json',json.dumps(meta).encode())),*mods.items()]:
-            buf.extend(f'--{sep}\r\nContent-Disposition: form-data; name="{k}"; filename="{k}"\r\nContent-Type: {typ}\r\n\r\n'.encode()+data+b'\r\n')
-           buf.extend(f'--{sep}--\r\n'.encode())
-           return cf(n,'versions?bindings_inherit=strict',bytes(buf),'multipart/form-data; boundary='+sep)['id']
-          def deploy(n,weights):
-           body=dict(strategy='percentage',versions=[dict(version_id=k,percentage=v) for k,v in weights.items()])
-           cf(n,'deployments',json.dumps(body).encode())
-           for _ in range(5):
-            if live(n)==weights:return
-            time.sleep(2)
-           raise ValueError()
-          def public(n,path,override=False):
-           h={'Cache-Control':'no-cache'}
-           if override:h['Cloudflare-Workers-Version-Overrides']=n+'="'+new[n]+'"'
-           return read(('https://woodela.com' if n==S else 'https://woodela-control.fluff-peanut.workers.dev')+path,h).decode()
-          def get_settings(n):
-           cfg=cf(n,'settings')
-           cfg['bindings']=sorted(cfg['bindings'],key=lambda b:b['name'])
-           return cfg
-          old[S]='8d0e9462-ef2d-4d2b-bf29-9c11ee69a699'
-          target='b20592ea40aae385f53501b5e9a7f4b0502fd61d33c4261740b5172e06d21705'
-          sha=lambda b:hashlib.sha256(b).hexdigest()
-          v=version(S,old[S]);entry=v['main_module'];orig=modules(v)
-          need(sha(orig[entry][1])=='b3b52537fc7d88ba22a951c8fec8dfae166f928398dbf2cd2c946a63c13f6147')
-          def parity(candidate):
-           m=modules(candidate)
-           need(sha(m[entry][1])==target and m[entry][0]==orig[entry][0])
-           need(set(m)==set(orig) and all(m[k]==orig[k] for k in orig if k!=entry))
-           need(normalized(candidate)==normalized(v))
-           print('PASS exact entry, other modules and configuration',target,flush=True)
-          import zipfile
-          need(live(S)=={old[S]:100} and cf(S,'versions')['items'][0]['id']==old[S])
-          need(sha(Path('release.zip').read_bytes())==Path('release.sha256').read_text().split()[0])
-          with zipfile.ZipFile('release.zip') as z:m={k:(t,z.read('modules/'+k)) for k,(t,_) in orig.items()}
-          need(sha(m[entry][1])==target and all(m[k]==orig[k] for k in orig if k!=entry))
+          new[S]='1ce0d275-23cb-4567-a689-67a1aab5e9e1'
+          weights={old[S]:100,new[S]:0}
+          candidate=version(S,new[S])
+          parity(candidate)
           settings=get_settings(S)
-          new[S]=upload(S,v,m)
-          print('STAGED',new[S],flush=True)
+          print('CHECK traffic',live(S),'annotations match',settings.get('annotations')==candidate['annotations'],flush=True)
+          need(cf(S,'versions')['items'][0]['id']==new[S] and settings.get('annotations')==candidate['annotations'])
+          need(candidate['annotations']['workers/message']=='WOODELA approved price fix b20592ea')
+          need(cf(S,'')['subdomain']['previews_enabled'] is False)
+          need(candidate['startup_time_ms']<1000)
+          need(live(S)=={old[S]:100})
+          deploy(S,weights)
           parity(version(S,new[S]))
-          need(live(S)=={old[S]:100} and get_settings(S)==settings)
-          deploy(S,{old[S]:100,new[S]:0})
-          parity(version(S,new[S]))
+          need(live(S)==weights and get_settings(S)==settings)
           print('PASS zero',live(S))
           PY
