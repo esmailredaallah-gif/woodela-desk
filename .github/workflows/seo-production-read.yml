@@ -1,0 +1,25 @@
+name: Verify storefront deployment identity
+on:
+  push:
+    branches: [qa/seo-production-read]
+    paths: [.github/workflows/seo-production-read.yml]
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Read active Worker version and module fingerprints only
+        env:
+          TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$TOKEN"
+          api=https://api.cloudflare.com/client/v4/accounts/3933fe1ee8011f69a4c52e28d0398002/workers
+          get_cf() {
+            curl -fsS --max-time 20 -H "Authorization: Bearer $TOKEN" "$api/$1"
+          }
+          version=$(get_cf scripts/woodela-production/deployments | jq -er '.result.deployments[0].versions | map(select(.percentage==100)) | select(length==1) | .[0].version_id')
+          [[ "$version" =~ ^[0-9a-f-]{36}$ ]]
+          echo "Active $version"
+          get_cf "workers/woodela-production/versions/$version?include=modules" | jq -er '.result.modules[] | select(.name=="orders-production.js") | .content_base64' | base64 -d | sha256sum
