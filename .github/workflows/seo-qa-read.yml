@@ -1,0 +1,20 @@
+name: Verify QA storefront access
+on:
+  push:
+    branches: [qa/seo-production-read]
+    paths: [.github/workflows/seo-qa-read.yml]
+permissions: {}
+jobs:
+  qa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Read isolated QA deployment
+        env:
+          ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$ACCOUNT" =~ ^[a-f0-9]{32}$ && "$ACCOUNT" != 3933fe1ee8011f69a4c52e28d0398002 && -n "$TOKEN" ]]
+          curl -fsS --max-time 20 -H "Authorization: Bearer $TOKEN" "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT/workers/scripts/woodela-qa/deployments" |
+            jq -er '.result.deployments[0].versions | map(select(.percentage==100)) | select(length==1) | .[0].version_id'
