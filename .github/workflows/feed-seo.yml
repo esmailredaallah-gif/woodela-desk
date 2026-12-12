@@ -1,0 +1,254 @@
+name: WOODELA feed seo
+on:
+  push:
+    branches: [audit/meta-feed-reference-1212]
+    paths: [.github/workflows/feed-seo.yml]
+permissions: {}
+concurrency: woodela-production-publish
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Separate SEO release
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+        run: |
+          python3 - <<'PYTHON'
+          import base64, hashlib, json, os, pathlib, re, subprocess, tempfile
+          import urllib.request, urllib.error, shutil
+          from uuid import UUID
+
+          API = 'https://api.cloudflare.com/client/v4/accounts/3933fe1ee8011f69a4c52e28d0398002/workers'
+          S = '/scripts/woodela-production'
+          W = '/workers/woodela-production'
+          BASE = 'd5f36228-6be0-49c7-acbc-bed19099a66d'
+          OLD = '186d6e86bec55994109ebab22f497310364335e788bb5bab223b19cf650ad9db'
+          NEW = '4299a43dddae90fc6377796b434f87b8fe906a59f4c21ab71ed5833f1332e9c7'
+          MAIN = 'orders-production.js'
+          sha = lambda b: hashlib.sha256(b).hexdigest()
+          stage = 'preflight'
+
+          def need(ok):
+              if not ok:
+                  raise RuntimeError()
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          def cf(path, data=None, content_type=None):
+              allowed_get = path in {S+'/deployments', S+'/versions', W, S+'/settings'} or bool(re.fullmatch(re.escape(W)+r'/versions/[a-f0-9-]{36}\?include=modules',path))
+              need((data is None and allowed_get) or (data is not None and path in (S+'/versions?bindings_inherit=strict',S+'/deployments')))
+              h = {'Authorization': 'Bearer ' + token, 'Accept': 'application/json'}
+              if content_type:
+                  h['Content-Type'] = content_type
+              req = urllib.request.Request(API + path, data=data, headers=h)
+              with urllib.request.build_opener(NoRedirect).open(req, timeout=25) as response:
+                  payload=json.load(response)
+              need(payload['success'] is True)
+              return payload['result']
+
+          def live():
+              return cf(S + '/deployments')['deployments'][0]
+
+          def previews_closed():
+              need(cf(W)['subdomain']['previews_enabled'] is False)
+
+          def version(i):
+              obj=cf(W + '/versions/' + str(UUID(i)) + '?include=modules')
+              need(obj['id']==i and obj['main_module']==MAIN)
+              return obj
+
+          def modules(v, main_hash):
+              # Cloudflare returns the exact same Static Assets _headers entry twice.
+              # Pin the count, names, MIME types and digests before collapsing the
+              # identical entries to one multipart field, as in the baseline upload.
+              from collections import Counter
+              headers=('_headers', 'text/plain', '917f21151a19eaa58d9ba39fd70daeb2c78bcb9e6301fa9fe547434aa9284933')
+              expected=Counter({(MAIN,'application/javascript+module',main_hash):1,headers:2})
+              entries=v['modules']
+              need(isinstance(entries,list) and len(entries)==3)
+              actual=Counter()
+              mods={}
+              for m in entries:
+                  name, typ=m['name'],m['content_type']
+                  data=base64.b64decode(m['content_base64'],validate=True)
+                  actual[(name,typ,sha(data))]+=1
+                  if name in mods:
+                      need(mods[name]==(typ,data))
+                  else:
+                      mods[name]=(typ,data)
+              need(actual==expected)
+              return mods
+
+          OLD='313f419974796a7b149b59c49c6151173c8dc970c9152bb97ac9bb5f1e01e5d1'
+          token=os.environ['CF_TOKEN']
+          def config(v):
+              # Ignore only documented version-envelope fields; preserve unrelated/nested metadata.
+              ignored={'id','number','author_email','author_id','created_on','modified_on','modules','urls'}
+              a={k:val for k,val in v.items() if k not in ignored}
+              if 'annotations' in a:
+                  a['annotations']={k:val for k,val in a['annotations'].items()
+                                    if k not in {'workers/message','workers/triggered_by'}}
+                  if not a['annotations']:
+                      a.pop('annotations')
+              a['bindings']=sorted(a['bindings'],key=lambda b:b['name'])
+              if 'compatibility_flags' in a:
+                  a['compatibility_flags']=sorted(a['compatibility_flags'])
+              return a
+          def multipart(meta, mods):
+              import secrets
+              boundary='woodela'+secrets.token_hex(24)
+              parts=[]
+              for name, typ, data in [('metadata','application/json',json.dumps(meta).encode())]+[(n,t,d) for n,(t,d) in mods.items()]:
+                  parts.append((f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; filename="{name}"\r\nContent-Type: {typ}\r\n\r\n').encode()+data+b'\r\n')
+              return b''.join(parts)+f'--{boundary}--\r\n'.encode(), 'multipart/form-data; boundary='+boundary
+
+
+          import time,csv,io
+          root='https://woodela.com'
+          ids=set('tissues woodgrain-duo metal-duo breakfast-mosaic steel-pattern snack-small leaf-duo breakfast-metal rope-handle melamine-ornate snack-four'.split())
+          def public(path):
+              need(path.startswith('/') and not path.startswith('//'))
+              request=urllib.request.Request(root+path,headers={'User-Agent':'WOODELA-Storefront-Check/1.0 (+https://woodela.com/)'})
+              try:
+                  with urllib.request.build_opener(NoRedirect).open(request,timeout=15) as r:
+                      need(r.status==200 and not r.headers.get('cf-mitigated'))
+                      return r.headers.get_content_type(),r.read()
+              except urllib.error.HTTPError as err:
+                  code=re.search(rb'error code: (\d+)',err.read(256))
+                  print('INFO HTTP',err.code,'Ray',err.headers.get('cf-ray'),'CF',code[1] if code else None,flush=True)
+                  raise
+          def home():
+              mime,body=public('/')
+              need(mime=='text/html')
+              html=body.decode()
+              items=json.loads(re.search(r'const PRODUCTS=(\[.*?\]);',html)[1])
+              need(len(items)==11 and {p['id'] for p in items}==ids)
+              return html,items
+          def deploy(i):
+              return cf(S+'/deployments',json.dumps(dict(strategy='percentage',versions=[dict(version_id=i,percentage=100)])).encode(),'application/json')
+          def active(i):
+              vs=live()['versions']
+              return len(vs)==1 and vs[0]['version_id']==i and vs[0]['percentage']==100
+          before,items=home()
+          priorCSV=public('/meta-catalog.csv')
+          need(priorCSV[0]=='text/csv')
+          need(public('/assets/woodela-arabic.woff2')[1].startswith(b'wOF2'))
+          priorPages={p['id']:public('/products/'+p['id']+'.html')[1].decode() for p in items}
+          print('INFO baseline storefront verified',flush=True)
+          seo_js='const wdSeoCopy={"metal-duo": ["طقم صواني تقديم خشب وميلامين بمقابض معدن | WOODELA", "طقم صينيتين بإطار زان روماني وسطح ميلامين ومقابض معدنية. استخدم الكبيرة لتقديم الفطار والصغيرة للقهوة والحلوى."], "snack-four": ["علبة تسالي خشب 4 أقسام بغطاء أكريليك | WOODELA", "علبة مكسرات وتسالي خشب 31 × 31 سم، بأربعة أقسام وغطاء أكريليك شفاف. لتقديم المكسرات والحلوى والتمر. الدفع عند الاستلام."], "leaf-duo": ["طقم صواني تقديم خشب بنقشة أوراق ومقابض معدن | WOODELA", "طقم صينيتين بتصميم أوراق ومقابض معدنية وإطار زان روماني، بمقاسين لتقديم القهوة والحلوى والمشروبات. الدفع عند الاستلام."], "woodgrain-duo": ["طقم صواني تقديم ميلامين بنقشة عروق الخشب | WOODELA", "طقم صينيتين بإطار زان روماني وسطح ميلامين بنقشة عروق الخشب، للتقديم اليومي وترتيب ركن القهوة. الدفع عند الاستلام."], "melamine-ornate": ["طقم صواني تقديم خشب وميلامين بزخارف أرابيسك | WOODELA", "طقم صينيتين بإطار زان روماني وتفاصيل أرابيسك مفرغة. الكبيرة لتقديم المشروبات، والصغيرة للتمر والحلوى."], "rope-handle": ["طقم صواني تقديم خشب بمقابض حبل، قطعتان | WOODELA", "طقم صينيتين بإطار زان روماني ومقابض بتفاصيل حبل. استخدم المقاسين لتقديم الفطار والقهوة أو الضيافة. الدفع عند الاستلام."], "steel-pattern": ["طقم صواني تقديم خشب فريز استيل بنقشة هندسية | WOODELA", "طقم صينيتين بإطار زان روماني ونقشة هندسية، بمقاسين لتقديم الأكواب والأطباق الصغيرة على طاولة الضيافة."], "breakfast-mosaic": ["صينية فطار خشب للسرير بأرجل قابلة للطي | WOODELA", "صينية فطار موزاييك 62 × 37 سم بإطار خشب زان وأرجل خشب قابلة للطي. للفطار على السرير أو الكنبة، وتُطوى للتخزين. الدفع عند الاستلام."], "breakfast-metal": ["صينية فطار خشب بمقابض معدن 62 × 37 سم | WOODELA", "صينية فطار واحدة مقاس 62 × 37 سم بإطار زان روماني ومقابض معدنية. لتقديم الأكواب والأطباق والمشروبات. الدفع عند الاستلام."], "snack-small": ["علبة تسالي خشب صغيرة 3 أقسام بغطاء أكريليك | WOODELA", "علبة مكسرات خشب صغيرة 31 × 16 سم، بثلاثة أقسام وغطاء أكريليك شفاف منزلق. مناسبة للقهوة والضيافة. الدفع عند الاستلام."], "tissues": ["حامل رول مناديل مطبخ خشب زان بتفصيلة زهرة | WOODELA", "حامل خشبي لرول مناديل المطبخ من الزان الروماني بتفصيلة زهرة. قطعة واحدة للمطبخ أو ركن القهوة. الدفع عند الاستلام."]};\nconst wdPreload=\'<link rel="preload" href="/assets/woodela-arabic.woff2" as="font" type="font/woff2" crossorigin>\';\nfunction wdFont(html){\n  if(html.includes(wdPreload)) return html;\n  return html.replace(/<meta charset="utf-8">/i,m=>m+wdPreload);\n}\nfunction renderSharedCatalog(...args){\n  return wdFont(wdOriginalCatalog(...args));\n}\nfunction renderCatalogDetail(html,product){\n  return wdSeo(wdOriginalDetail(html,product),product);\n}\nfunction wdSeo(page,product){\n  const availability=product.stock===0?\'https://schema.org/OutOfStock\':\'https://schema.org/InStock\';\n  const returnPolicy={\'@type\':\'MerchantReturnPolicy\',applicableCountry:\'EG\',\n    returnPolicyCategory:\'https://schema.org/MerchantReturnFiniteReturnWindow\',merchantReturnDays:14,\n    merchantReturnLink:\'https://woodela.com/#policies\'};\n  // Quote a single unit. The basket threshold applies to the entire order.\n  const shippingDetails={\'@type\':\'OfferShippingDetails\',\n    shippingDestination:{\'@type\':\'DefinedRegion\',addressCountry:\'EG\'},\n    shippingRate:{\'@type\':\'MonetaryAmount\',currency:\'EGP\',value:product.price>=1000?0:60},\n    shippingSettingsLink:\'https://woodela.com/#policies\',\n    description:\'الشحن 60 جنيهًا للطلبات الأقل من 1000 جنيه، ومجاني من 1000 جنيه. التوصيل خلال 3 إلى 5 أيام.\'};\n\n  const pair=Object.hasOwn(wdSeoCopy,product.id)?wdSeoCopy[product.id]:null;\n  if(!pair) return page;\n  const [title,desc]=pair;\n  return wdFont(page)\n    .replace(/<title>[^<]*<\\/title>/,()=>\'<title>\'+title+\'</title>\')\n    .replace(/(<meta (?:name="description"|property="og:description") content=")[^"]*/g,(_,prefix)=>prefix+desc)\n    .replace(/(<meta property="og:title" content=")[^"]*/,(_,prefix)=>prefix+title)\n    .replace(/(<script type="application\\/ld\\+json">)([^<]+)(<\\/script>)/g,(all,start,text,end)=>{\n      const schema=JSON.parse(text);\n      if(schema[\'@type\']!==\'Product\'||!schema.offers) return all;\n      Object.assign(schema.offers,{availability,shippingDetails,hasMerchantReturnPolicy:returnPolicy});\n      return start+JSON.stringify(schema).replaceAll(\'<\',\'\\\\u003c\')+end;\n    });\n}\n'
+          copy=json.loads('{"metal-duo": ["طقم صواني تقديم خشب وميلامين بمقابض معدن | WOODELA", "طقم صينيتين بإطار زان روماني وسطح ميلامين ومقابض معدنية. استخدم الكبيرة لتقديم الفطار والصغيرة للقهوة والحلوى."], "snack-four": ["علبة تسالي خشب 4 أقسام بغطاء أكريليك | WOODELA", "علبة مكسرات وتسالي خشب 31 × 31 سم، بأربعة أقسام وغطاء أكريليك شفاف. لتقديم المكسرات والحلوى والتمر. الدفع عند الاستلام."], "leaf-duo": ["طقم صواني تقديم خشب بنقشة أوراق ومقابض معدن | WOODELA", "طقم صينيتين بتصميم أوراق ومقابض معدنية وإطار زان روماني، بمقاسين لتقديم القهوة والحلوى والمشروبات. الدفع عند الاستلام."], "woodgrain-duo": ["طقم صواني تقديم ميلامين بنقشة عروق الخشب | WOODELA", "طقم صينيتين بإطار زان روماني وسطح ميلامين بنقشة عروق الخشب، للتقديم اليومي وترتيب ركن القهوة. الدفع عند الاستلام."], "melamine-ornate": ["طقم صواني تقديم خشب وميلامين بزخارف أرابيسك | WOODELA", "طقم صينيتين بإطار زان روماني وتفاصيل أرابيسك مفرغة. الكبيرة لتقديم المشروبات، والصغيرة للتمر والحلوى."], "rope-handle": ["طقم صواني تقديم خشب بمقابض حبل، قطعتان | WOODELA", "طقم صينيتين بإطار زان روماني ومقابض بتفاصيل حبل. استخدم المقاسين لتقديم الفطار والقهوة أو الضيافة. الدفع عند الاستلام."], "steel-pattern": ["طقم صواني تقديم خشب فريز استيل بنقشة هندسية | WOODELA", "طقم صينيتين بإطار زان روماني ونقشة هندسية، بمقاسين لتقديم الأكواب والأطباق الصغيرة على طاولة الضيافة."], "breakfast-mosaic": ["صينية فطار خشب للسرير بأرجل قابلة للطي | WOODELA", "صينية فطار موزاييك 62 × 37 سم بإطار خشب زان وأرجل خشب قابلة للطي. للفطار على السرير أو الكنبة، وتُطوى للتخزين. الدفع عند الاستلام."], "breakfast-metal": ["صينية فطار خشب بمقابض معدن 62 × 37 سم | WOODELA", "صينية فطار واحدة مقاس 62 × 37 سم بإطار زان روماني ومقابض معدنية. لتقديم الأكواب والأطباق والمشروبات. الدفع عند الاستلام."], "snack-small": ["علبة تسالي خشب صغيرة 3 أقسام بغطاء أكريليك | WOODELA", "علبة مكسرات خشب صغيرة 31 × 16 سم، بثلاثة أقسام وغطاء أكريليك شفاف منزلق. مناسبة للقهوة والضيافة. الدفع عند الاستلام."], "tissues": ["حامل رول مناديل مطبخ خشب زان بتفصيلة زهرة | WOODELA", "حامل خشبي لرول مناديل المطبخ من الزان الروماني بتفصيلة زهرة. قطعة واحدة للمطبخ أو ركن القهوة. الدفع عند الاستلام."]}')
+          preload='<link rel="preload" href="/assets/woodela-arabic.woff2" as="font" type="font/woff2" crossorigin>'
+          def restore_code(data):
+              src=data.decode()
+              for name,new in [('renderCatalogDetail','wdOriginalDetail'),('renderSharedCatalog','wdOriginalCatalog')]:
+                  orig='function '+name+'('
+                  need(src.count(orig)==1 and new not in src)
+                  src=src.replace(orig,'function '+new+'(')
+              return (src+'\n'+seo_js).encode()
+          def main():
+              global stage,NEW
+              stage='preflight / active deployment response'
+              original_deploy=live()
+              stage='preflight / active baseline at 100 percent'
+              vs=original_deploy['versions']
+              need(len(vs)==1 and vs[0]['version_id']==BASE and vs[0]['percentage']==100)
+              stage='preflight / script settings response'
+              original_settings=cf(S+'/settings')
+              stage='preflight / preview settings disabled'
+              previews_closed()
+              stage='preflight / baseline version and modules response'
+              old=version(BASE); baseline=modules(old,OLD)
+              stage='preflight / baseline source fingerprint'
+              need(sha(baseline[MAIN][1])==OLD)
+              stage='preflight / baseline asset configuration'
+              need(isinstance(old['assets']['config'],dict))
+              stage='preflight / baseline asset binding'
+              need(sum(b['type']=='assets' and b['name']=='ASSETS' for b in old['bindings'])==1)
+              stage='preflight / unique binding names'
+              need(len({b['name'] for b in old['bindings']})==len(old['bindings']))
+              stage='preflight / patch and expected output fingerprint'
+              mods=dict(baseline); mods[MAIN]=(baseline[MAIN][0],restore_code(baseline[MAIN][1]))
+              NEW=sha(mods[MAIN][1])
+              stage='preflight / candidate JavaScript syntax'
+              with tempfile.TemporaryDirectory() as d:
+                  f=pathlib.Path(d)/'candidate.mjs'; f.write_bytes(mods[MAIN][1])
+                  subprocess.run(['node','--check',str(f)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              meta={k:old[k] for k in ('main_module','compatibility_date','compatibility_flags','usage_model','limits','placement','cache_options','observability') if k in old}
+              # Inherit secret-valued bindings by name; never copy their values to upload metadata.
+              meta['bindings']=[b if b['type']=='assets' else {'type':'inherit','name':b['name']} for b in old['bindings']]
+              meta['keep_assets']=True
+              meta['annotations']={'workers/message':'WOODELA product metadata and font preload'}
+              # The legacy upload inherits assets from the latest upload; don't use it if a newer draft exists.
+              stage='preflight / latest upload is inheritance base'
+              need(cf(S+'/versions')['items'][0]['id']==BASE)
+              stage='preflight / final previews and deployment parity'
+              previews_closed()
+              need(live()==original_deploy and cf(S+'/settings')==original_settings)
+              stage='upload request (do not retry if uncertain)'
+              body,mime=multipart(meta,mods)
+              result=cf(S+'/versions?bindings_inherit=strict',body,mime)
+              candidate=str(UUID(result['id']))
+              need(candidate!=BASE)
+              print('Uploaded candidate ID:',candidate,NEW,flush=True)
+              stage='readback / settings parity (leave unpromoted)'
+              returned=version(candidate)
+              downloaded=modules(returned,NEW)
+              need(downloaded==mods)
+              a,b=config(old),config(returned)
+              t0,t1=a.pop('startup_time_ms'),b.pop('startup_time_ms')
+              print('INFO startup ms',t0,t1,flush=True)
+              need(0<=t1<=t0+5 and t1<1000)
+              need(a==b)
+              previews_closed()
+              need(live()==original_deploy and cf(S+'/settings')==original_settings)
+
+              stage='publish'
+              need(active(BASE))
+              print('INFO rollback',BASE,flush=True)
+              try:
+                  deploy(candidate)
+                  time.sleep(8)
+                  stage='verify live version'
+                  need(active(candidate))
+                  stage='public CSV'
+                  typ,data=public('/meta-catalog.csv')
+                  need(typ=='text/csv')
+                  rows=list(csv.reader(io.StringIO(data.decode())))
+                  need(rows.pop(0)=='id title description availability condition price link image_link brand'.split())
+                  need(len(rows)==11 and {r[0] for r in rows}==ids)
+                  print('INFO 11 IDs OK',flush=True)
+                  stage='storefront and tracking parity'
+                  after,products=home()
+                  need(after.count(preload)==1 and before==after.replace(preload,''))
+                  need(priorCSV==(typ,data))
+                  stage='live product pages'
+                  for p in products:
+                      sku=p['id']
+                      page=public('/products/'+sku+'.html')[1].decode()
+                      title,desc=copy[sku]
+                      need(page.count(preload)==1 and '<title>'+title+'</title>' in page)
+                      need('name="description" content="'+desc+'"' in page)
+                      need('<body' in page and page.split('<body',1)[1]==priorPages[sku].split('<body',1)[1])
+                      offer=json.loads(re.search(r'<script type="application/ld\+json">([^<]+)',page)[1])['offers']
+                      need(offer['price']==p['price'] and offer['shippingDetails']['shippingRate']['value']==(60 if p['price']<1000 else 0))
+                      need(offer['hasMerchantReturnPolicy']['merchantReturnDays']==14)
+                      need(offer['availability'].endswith('OutOfStock' if p['stock']==0 else 'InStock'))
+                  print('INFO all live checks passed',candidate)
+              except Exception:
+                  print('INFO failure at',stage,flush=True)
+                  if active(candidate):
+                      deploy(BASE)
+                      time.sleep(6)
+                      need(home()[0]==before and public('/meta-catalog.csv')==priorCSV)
+                  need(active(BASE))
+                  print('INFO restored',BASE,flush=True)
+                  raise
+          try:
+              main()
+          except Exception:
+              print('INFO stopped',stage,flush=True)
+              raise
+          PYTHON
