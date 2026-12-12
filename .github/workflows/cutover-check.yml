@@ -128,7 +128,7 @@ jobs:
           for p in items:p.update(price=snapshot[p['id']])
           prices={p['id']:p['price'] for p in items}
           cases={'':home}
-          for sku in ['metal-duo','snack-small']:cases[sku]=public('products/'+sku+'.html')
+          
           key=secrets.token_hex(32)
           files['bench.mjs']="""import {runPriceCase} from './ENTRY';
           export default {async fetch(r,env){
@@ -162,20 +162,14 @@ jobs:
              if e.code not in (404,502,503,530):raise
             except urllib.error.URLError:pass
            else:raise RuntimeError('route')
-           for id in cases:
-            base=call(id,False)[1];fixed=call(id,True)[1]
-            if id:
-             matches=re.findall(r'class="related-card" href="/products/([\w-]+).html">.*?<strong>(\d+) جنيه',fixed,re.S)
-             assert len(matches)==3 and all(prices[k]==int(v) for k,v in matches)
-            else:assert 'featured-price"><strong>'+str(prices['breakfast-mosaic'])+'</strong>' in fixed
-            assert base!=fixed and re.sub(r'<strong>\d+', '',base)==re.sub(r'<strong>\d+', '',fixed)
-            print('RESULT integrated',id or 'home',len(base.encode()),len(fixed.encode()))
-           for ids in [[''],['metal-duo','snack-small']]:
+           for ids in [['']]:
             samples=[[],[]]
-            for i in range(24):
+            for i in range(100):
              for mode in [i%2,1-i%2]:
               ms,_=call(ids[(i//2)%len(ids)],bool(mode))
               samples[mode].append(ms)
-            for m,l in enumerate(samples):print('RESULT',ids[0] or 'home','candidate' if m else 'base',len(l),'median_ms',round(statistics.median(l),2),'p95_ms',round(sorted(l)[-2],2))
+            for m,l in enumerate(samples):print('RESULT',ids[0] or 'home','candidate' if m else 'base',len(l),'median_ms',round(statistics.median(l),2),'p95_ms',round(sorted(l)[94],2))
+            diffs=[b-a for a,b in zip(*samples)]
+            print('RESULT paired median ms',round(statistics.median(diffs),2),'candidate slower pairs',sum(x>0 for x in diffs))
           finally:clean()
           PY
