@@ -1,0 +1,38 @@
+name: WOODELA session routing read only
+on:
+  push:
+    branches: [audit/session-route-1212]
+    paths: [.github/workflows/session-route-read.yml]
+permissions: {}
+jobs:
+  inspect:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.actor == github.repository_owner && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Inspect existing version affinity only
+        env:
+          TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json,urllib.request as u,urllib.error,os,re
+          class StopRedirect(u.HTTPRedirectHandler):
+              def redirect_request(self,*args):return None
+          t=os.environ['TOKEN'].strip()
+          if not t:raise SystemExit('STOP missing repository secret')
+          print('CHECK repository secret available')
+          def get(stage,path):
+              req=u.Request('https://api.cloudflare.com/client/v4'+path,headers={'Authorization':'Bearer '+t,'User-Agent':'WOODELA-Storefront-Check/1.0 (+https://woodela.com/)'})
+              try:
+                  with u.build_opener(StopRedirect).open(req,timeout=12) as r:return json.load(r)['result']
+              except urllib.error.HTTPError as e:
+                  print('STOP',stage,'HTTP',e.code)
+                  try:
+                      for x in json.loads(e.read(8192)).get('errors',[]):
+                          if type(x.get('code')) is int:print('CF code',x['code'])
+                  finally:raise SystemExit(1)
+          z=get('zone lookup','/zones?name=woodela.com&status=active')
+          if len(z)!=1 or z[0]['name']!='woodela.com' or not re.fullmatch('[a-f0-9]{32}',z[0]['id']):raise SystemExit('STOP zone not visible')
+          rules=get('request header rules','/zones/'+z[0]['id']+'/rulesets/phases/http_request_late_transform/entrypoint')
+          print('CHECK affinity rules',sum(1 for r in rules.get('rules',[]) if r.get('enabled') and 'cloudflare-workers-version-key' in {k.lower() for k in r.get('action_parameters',{}).get('headers',{})}))
+          PY
