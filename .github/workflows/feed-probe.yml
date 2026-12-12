@@ -1,0 +1,21 @@
+name: WOODELA feed probe
+on:
+  push:
+    branches: [audit/meta-feed-reference-1212]
+    paths: [.github/workflows/feed-probe.yml]
+permissions: {}
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check HTTP
+        run: |
+          python3 - <<'PYTHON'
+          import urllib.request,urllib.error,re
+          for headers in [{},{'User-Agent':'WOODELA-Storefront-Check/1.0 (+https://woodela.com/)'}]:
+           try:r=urllib.request.urlopen(urllib.request.Request('https://woodela.com/',headers=headers),timeout=15)
+           except urllib.error.HTTPError as e:r=e
+           data=r.read()
+           print('RESULT',headers,r.status,[r.headers.get(k) for k in ('Server','cf-ray','cf-mitigated','content-type')],len(data),re.findall(rb'error code: [0-9]+|<title>[^<]{1,90}',data)[:1],b'const PRODUCTS=' in data)
+          PYTHON
