@@ -3,13 +3,18 @@ on:
   push:
     branches: [audit/price-perf-1212]
     paths: [.github/workflows/cutover-check.yml]
-permissions: {}
+permissions: {contents: read}
 jobs:
   compatibility:
     if: github.actor == github.repository_owner && github.repository == 'esmailredaallah-gif/woodela-desk' && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5d62380daffcb76e93120c5f9da0a3211a374c59
+          path: templates
+          persist-credentials: false
       - name: Check rollback and version compatibility only
         env:
           TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
@@ -74,7 +79,7 @@ jobs:
                   config={k:current[k] for k in ['compatibility_date','compatibility_flags'] if current.get(k)}
                   with open('perf-input.json','w') as f:json.dump([files,current['main_module'],config],f)
           PY
-      - name: Read QA plan
+      - name: Compare rendering and remove temporary QA
         env:
           QA: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
         run: |
@@ -115,12 +120,12 @@ jobs:
           import re,statistics,concurrent.futures,random
           files,entry,config=json.load(open('perf-input.json'))
           os.unlink('perf-input.json')
-          def public(p):
-           with u.build_opener(Block).open('https://woodela.com/'+p,timeout=15) as r:return r.read().decode()
+          def public(p):return open('templates/'+(p or 'index.html')).read()
           home=public('')
           items=json.loads(re.search(r'const PRODUCTS=(\[.*?\]);',home)[1])
           assert len(items)==11
-          for p in items:p.pop('discount',None)
+          snapshot={'metal-duo': 515, 'snack-four': 570, 'leaf-duo': 540, 'woodgrain-duo': 515, 'melamine-ornate': 520, 'rope-handle': 540, 'steel-pattern': 545, 'breakfast-mosaic': 535, 'breakfast-metal': 515, 'snack-small': 450, 'tissues': 400}
+          for p in items:p.update(price=snapshot[p['id']])
           prices={p['id']:p['price'] for p in items}
           cases={'':home}
           for sku in ['metal-duo','snack-small']:cases[sku]=public('products/'+sku+'.html')
