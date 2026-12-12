@@ -11,10 +11,10 @@ jobs:
     steps:
       - name: Read isolated QA deployment
         env:
-          ACCOUNT: ${{ vars.WOODELA_QA_CLOUDFLARE_ACCOUNT_ID }}
+          ACCOUNT: ${{ vars.WOODELA_DESIGN_QA_ACCOUNT_ID }}
           TOKEN: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
         run: |
           set -euo pipefail
           [[ "$ACCOUNT" =~ ^[a-f0-9]{32}$ && "$ACCOUNT" != 3933fe1ee8011f69a4c52e28d0398002 && -n "$TOKEN" ]]
-          curl -fsS --max-time 20 -H "Authorization: Bearer $TOKEN" "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT/workers/scripts/woodela-qa/deployments" |
-            jq -er '.result.deployments[0].versions | map(select(.percentage==100)) | select(length==1) | .[0].version_id'
+          curl -fsS --max-time 20 -H "Authorization: Bearer $TOKEN" "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT/workers/scripts" |
+            jq -er '.result[] | .id | select(test("^woodela-.*qa"))'
