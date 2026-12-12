@@ -33,7 +33,6 @@ jobs:
               current=get(w+'/versions/'+ver+'?include=modules')
               assert get(s+'/versions')['items'][0]['id']==ver
               mods=[base64.b64decode(m['content_base64']) for m in current['modules'] if m['name']==current['main_module']]
-          PY
               import hashlib,re
               expected={'woodela-production':'8d0e9462-ef2d-4d2b-bf29-9c11ee69a699','woodela-control':'b8fbe7c2-fe04-42cc-9f59-9ee7a215357c'}
               assert ver==expected[name] and len(mods)==1
@@ -48,3 +47,4 @@ jobs:
                   for line in src.splitlines():
                       if len(line)<450 and re.search(r'\b(renderCatalogDetail|renderSharedCatalog|readSharedCatalog|studioPage|applyStudio|wdOriginalDetail|qaUnitPrice|renderStoreDesign)\(',line):
                           print('AUDIT call',re.sub(r"""['"`][^'"`]*['"`]|[a-zA-Z0-9_-]{32,}""","...",line.strip())[:190])
+          PY
