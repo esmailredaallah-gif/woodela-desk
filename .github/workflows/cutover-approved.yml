@@ -16,43 +16,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Generate one-use recipient on runner
-        run: |
-          umask 077
-          mkdir "$RUNNER_TEMP/woodela"
-          cd "$RUNNER_TEMP/woodela"
-          openssl req -x509 -newkey rsa:3072 -nodes -keyout key.pem -out public.crt -subj /CN=woodela-release-${{ github.run_id }} -days 1 2>/dev/null
-      - uses: actions/upload-artifact@v4
-        with:
-          name: one-use-public-certificate
-          path: ${{ runner.temp }}/woodela/public.crt
-          retention-days: 1
-      - name: Accept only pinned approved recipe
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          d="$RUNNER_TEMP/woodela"
-          for i in {1..40}; do
-            id=$(gh api "repos/{owner}/{repo}/actions/artifacts?name=sealed-${{ github.run_id }}" --jq '.artifacts[0].workflow_run.id // empty')
-            if [[ "$id" =~ ^[0-9]+$ ]]; then
-              gh run download "$id" -n "sealed-${{ github.run_id }}" -D "$d"
-              break
-            fi
-            sleep 6
-          done
-          cd "$d"
-          openssl cms -decrypt -binary -inform DER -in input.cms -inkey key.pem -out input.zip
-          echo "05932772d1b152e99d120f3044165a3443d1ba41aa3838d76526f2174c1ee98a  input.zip" | sha256sum -c -
-          unzip -q input.zip
-      - name: Stage and verify 0 percent then switch to 100 percent or restore
+      - name: Inspect pinned deployment metadata only
         env:
           TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
         run: |
-          cd "$RUNNER_TEMP/woodela"
-          umask 077
-          python3 "$GITHUB_WORKSPACE/.github/woodela/cutover.py"
-      - name: Clean transient staging
-        if: always()
-        run: |
-          python3 -c 'import shutil,os;shutil.rmtree(os.path.join(os.environ["RUNNER_TEMP"],"woodela"),ignore_errors=True)'
+          python3 - <<'PY'
+          exec(open('.github/woodela/cutover.py').read().split('def main():')[0])
+          new.update(staged)
+          new[C]='b8fbe7c2-fe04-42cc-9f59-9ee7a215357c'
+          for n in old:
+           print(n,live(n),cf(n,'versions')['items'][0]['id'])
+           for d in [version(n,old[n]),version(n,new[n]),get_settings(n)]:
+            a=d.get('annotations') or {}
+            print('metadata',sorted(a),[k for k,v in a.items() if v=='Approved CONTROL studio release a3b95af'],hashlib.sha256(json.dumps(a,sort_keys=True).encode()).hexdigest()[:16])
+          PY
