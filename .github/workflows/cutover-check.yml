@@ -1,4 +1,4 @@
-name: WOODELA price source read only
+name: WOODELA isolated price performance
 on:
   push:
     branches: [audit/price-perf-1212]
@@ -8,22 +8,49 @@ jobs:
   compatibility:
     if: github.actor == github.repository_owner && github.repository == 'esmailredaallah-gif/woodela-desk' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 6
     steps:
       - name: Read QA plan
         env:
           QA: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
         run: |
           python3 - <<'PY'
-          import urllib.request as u,urllib.error,os,json
-          if not os.environ["QA"].strip():raise SystemExit("FAIL absent")
-          try:print("INFO status",json.load(u.urlopen(u.Request("https://api.cloudflare.com/client/v4/user/tokens/verify",headers={"Authorization":"Bearer "+os.environ["QA"].strip()})))["result"]["status"])
-          except urllib.error.HTTPError as e:print("INFO verify",e.code)
-          for p in ['workers/subdomain','workers/account-settings','subscriptions','workers/scripts']:
-              try:
-                  d=json.load(u.urlopen(u.Request('https://api.cloudflare.com/client/v4/accounts/bf8c8e48549926bfe1c78eb58241574e/'+p,headers={'Authorization':'Bearer '+os.environ['QA'].strip()})))['result']
-                  if p=='subscriptions': print('INFO plans',[i['rate_plan']['id'] for i in d])
-                  elif p.endswith('scripts'):print('INFO models',set(i.get('usage_model') for i in d))
-                  else: print('INFO',p,d.get('default_usage_model'),d.get('subdomain'),list(d))
-              except urllib.error.HTTPError as e: print('INFO',p,e.code)
+          import os,json,urllib.request as u,urllib.error,uuid,time,secrets
+          root='https://api.cloudflare.com/client/v4/accounts/bf8c8e48549926bfe1c78eb58241574e/workers/'
+          class Block(u.HTTPRedirectHandler):
+           def redirect_request(self,*args):return None
+          def api(path,method='GET',body=None,mime='application/json',allow=()):
+           assert path.startswith(('scripts','subdomain'))
+           req=u.Request(root+path,data=body,method=method,headers={'Authorization':'Bearer '+os.environ['QA'].strip(),'Content-Type':mime})
+           try:
+            with u.build_opener(Block).open(req,timeout=25) as r:
+             d=json.load(r);assert d['success'];return d['result']
+           except urllib.error.HTTPError as e:
+            if e.code in allow:return None
+            print('INFO',method,e.code,[(i['code'],i['message'][:155]) for i in json.load(e)['errors']]);raise
+          def put(files,meta):
+           b=uuid.uuid4().hex
+           data=b''
+           for k,v in [('metadata',json.dumps(meta)),*files.items()]:
+            tag='application/json' if k=='metadata' else 'application/javascript+module'
+            data+=f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{k}"\r\nContent-Type: {tag}\r\n\r\n'.encode()+v.encode()+b'\r\n'
+           return api(path,'PUT',data+f'--{b}--\r\n'.encode(),'multipart/form-data; boundary='+b)
+          def clean():
+           for wait in [1,2,4]:
+            try:
+             api(path,'DELETE',allow=(404,))
+             time.sleep(wait)
+             if not any(s['id']==name for s in api('scripts')):
+              print('CLEAN verified absent',name);return
+            except Exception: time.sleep(wait)
+           raise RuntimeError('cleanup')
+          assert api('subdomain')['subdomain']=='homenova063'
+          name='wd-price-'+os.environ['GITHUB_RUN_ID']
+          path='scripts/'+name
+          assert not any(s['id']==name for s in api('scripts'))
+          try:
+           put({'main.mjs':'export default {fetch(){return new Response(null,{status:404})}}'},{'main_module':'main.mjs','compatibility_date':'2025-01-01','limits':{'cpu_ms':10}})
+           print('INFO custom CPU accepted, plan unverified')
+          except urllib.error.HTTPError:pass
+          finally:clean()
           PY
