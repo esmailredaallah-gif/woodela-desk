@@ -1,0 +1,38 @@
+name: WOODELA feed bookmark
+on:
+  push:
+    branches: [audit/meta-feed-reference-1212]
+    paths: [.github/workflows/feed-bookmark.yml]
+permissions: {}
+concurrency: woodela-production-publish
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read only version and D1 check
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+        run: |
+          python3 - <<'PYTHON'
+          import json,os,urllib.request as u, urllib.error,hashlib,base64,re
+          root='https://api.cloudflare.com/client/v4/accounts/3933fe1ee8011f69a4c52e28d0398002'
+          def get(path):
+              try:
+                  with u.urlopen(u.Request(root+path,headers={'Authorization':'Bearer '+os.environ['CF_TOKEN']}),timeout=20) as r:return json.load(r)['result']
+              except urllib.error.HTTPError as e:
+                  print('INFO',"read-only call",e.code)
+          stores={}
+          for n in ['woodela-production','woodela-owner-orders-reader','woodela-control','woodela-qa']:
+              s=get('/workers/scripts/'+n+'/settings')
+              if not s:continue
+              stores[n]={b['id'] for b in s['bindings'] if b['type']=='d1'}
+              print('INFO',n,'D1 bindings',len(stores[n]))
+          prod=stores['woodela-production'] & stores['woodela-owner-orders-reader']
+          assert len(prod)==1
+          print('INFO separate hosted QA data',bool(stores['woodela-qa']) and stores['woodela-qa'].isdisjoint(prod))
+          for database in prod|stores['woodela-control']:
+              assert re.fullmatch('[a-f0-9-]{36}',database)
+              result=get('/d1/database/'+database+'/time_travel/bookmark')
+              print('INFO', 'store' if database in prod else 'control','restore bookmark available',bool(result and result.get('bookmark')))
+              if not result:raise SystemExit('Backup access blocked')
