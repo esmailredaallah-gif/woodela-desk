@@ -1,0 +1,222 @@
+name: WOODELA feed release
+on:
+  push:
+    branches: [audit/meta-feed-reference-1212]
+    paths: [.github/workflows/feed-release.yml]
+permissions: {}
+concurrency: woodela-production-publish
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Feed only
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+        run: |
+          python3 - <<'PYTHON'
+          import base64, hashlib, json, os, pathlib, re, subprocess, tempfile
+          import urllib.request, urllib.error, shutil
+          from uuid import UUID
+
+          API = 'https://api.cloudflare.com/client/v4/accounts/3933fe1ee8011f69a4c52e28d0398002/workers'
+          S = '/scripts/woodela-production'
+          W = '/workers/woodela-production'
+          BASE = '53f7b19c-f462-40f7-b3c2-f89257f23031'
+          OLD = '186d6e86bec55994109ebab22f497310364335e788bb5bab223b19cf650ad9db'
+          NEW = '4299a43dddae90fc6377796b434f87b8fe906a59f4c21ab71ed5833f1332e9c7'
+          MAIN = 'orders-production.js'
+          sha = lambda b: hashlib.sha256(b).hexdigest()
+          stage = 'preflight'
+
+          def need(ok):
+              if not ok:
+                  raise RuntimeError()
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          def cf(path, data=None, content_type=None):
+              allowed_get = path in {S+'/deployments', S+'/versions', W, S+'/settings'} or bool(re.fullmatch(re.escape(W)+r'/versions/[a-f0-9-]{36}\?include=modules',path))
+              need((data is None and allowed_get) or (data is not None and path in (S+'/versions?bindings_inherit=strict',S+'/deployments')))
+              h = {'Authorization': 'Bearer ' + token, 'Accept': 'application/json'}
+              if content_type:
+                  h['Content-Type'] = content_type
+              req = urllib.request.Request(API + path, data=data, headers=h)
+              with urllib.request.build_opener(NoRedirect).open(req, timeout=25) as response:
+                  payload=json.load(response)
+              need(payload['success'] is True)
+              return payload['result']
+
+          def live():
+              return cf(S + '/deployments')['deployments'][0]
+
+          def previews_closed():
+              need(cf(W)['subdomain']['previews_enabled'] is False)
+
+          def version(i):
+              obj=cf(W + '/versions/' + str(UUID(i)) + '?include=modules')
+              need(obj['id']==i and obj['main_module']==MAIN)
+              return obj
+
+          def modules(v, main_hash):
+              # Cloudflare returns the exact same Static Assets _headers entry twice.
+              # Pin the count, names, MIME types and digests before collapsing the
+              # identical entries to one multipart field, as in the baseline upload.
+              from collections import Counter
+              headers=('_headers', 'text/plain', '917f21151a19eaa58d9ba39fd70daeb2c78bcb9e6301fa9fe547434aa9284933')
+              expected=Counter({(MAIN,'application/javascript+module',main_hash):1,headers:2})
+              entries=v['modules']
+              need(isinstance(entries,list) and len(entries)==3)
+              actual=Counter()
+              mods={}
+              for m in entries:
+                  name, typ=m['name'],m['content_type']
+                  data=base64.b64decode(m['content_base64'],validate=True)
+                  actual[(name,typ,sha(data))]+=1
+                  if name in mods:
+                      need(mods[name]==(typ,data))
+                  else:
+                      mods[name]=(typ,data)
+              need(actual==expected)
+              return mods
+
+          OLD=NEW
+          token=os.environ['CF_TOKEN']
+          def config(v):
+              # Ignore only documented version-envelope fields; preserve unrelated/nested metadata.
+              ignored={'id','number','author_email','author_id','created_on','modified_on','modules','urls'}
+              a={k:val for k,val in v.items() if k not in ignored}
+              if 'annotations' in a:
+                  a['annotations']={k:val for k,val in a['annotations'].items()
+                                    if k not in {'workers/message','workers/triggered_by'}}
+                  if not a['annotations']:
+                      a.pop('annotations')
+              a['bindings']=sorted(a['bindings'],key=lambda b:b['name'])
+              if 'compatibility_flags' in a:
+                  a['compatibility_flags']=sorted(a['compatibility_flags'])
+              return a
+          def multipart(meta, mods):
+              import secrets
+              boundary='woodela'+secrets.token_hex(24)
+              parts=[]
+              for name, typ, data in [('metadata','application/json',json.dumps(meta).encode())]+[(n,t,d) for n,(t,d) in mods.items()]:
+                  parts.append((f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; filename="{name}"\r\nContent-Type: {typ}\r\n\r\n').encode()+data+b'\r\n')
+              return b''.join(parts)+f'--{boundary}--\r\n'.encode(), 'multipart/form-data; boundary='+boundary
+
+
+          import time,csv,io
+          root='https://woodela.com'
+          ids=set('tissues woodgrain-duo metal-duo breakfast-mosaic steel-pattern snack-small leaf-duo breakfast-metal rope-handle melamine-ornate snack-four'.split())
+          def public(path):
+              need(path.startswith('/') and not path.startswith('//'))
+              request=urllib.request.Request(root+path,headers={'User-Agent':'WOODELA-Storefront-Check/1.0 (+https://woodela.com/)'})
+              try:
+                  with urllib.request.build_opener(NoRedirect).open(request,timeout=15) as r:
+                      need(r.status==200 and not r.headers.get('cf-mitigated'))
+                      return r.headers.get_content_type(),r.read()
+              except urllib.error.HTTPError as err:
+                  code=re.search(rb'error code: (\d+)',err.read(256))
+                  print('INFO HTTP',err.code,'Ray',err.headers.get('cf-ray'),'CF',code[1] if code else None,flush=True)
+                  raise
+          def home():
+              mime,body=public('/')
+              need(mime=='text/html')
+              html=body.decode()
+              items=json.loads(re.search(r'const PRODUCTS=(\[.*?\]);',html)[1])
+              need(len(items)==11 and {p['id'] for p in items}==ids)
+              return html,items
+          def deploy(i):
+              return cf(S+'/deployments',json.dumps(dict(strategy='percentage',versions=[dict(version_id=i,percentage=100)])).encode(),'application/json')
+          def active(i):
+              vs=live()['versions']
+              return len(vs)==1 and vs[0]['version_id']==i and vs[0]['percentage']==100
+          before,items=home()
+          print('INFO baseline storefront verified',flush=True)
+          def restore_code(data):
+              src=data.decode()
+              marker='async fetch(request, env) {'
+              i=src.rindex(marker,0,src.index('readSharedCatalog(env.PRODUCTION_ORDERS)'))+len(marker)
+              return (src[:i]+'\nif(request.url.startsWith("https://woodela.com/meta-catalog.csv") && new URL(request.url).pathname==="/meta-catalog.csv"){\n\nconst row = values => values.map(value => \'"\' + String(value).replaceAll(\'"\', \'""\') + \'"\').join(\',\');\n\nasync function metaCatalog(request, db, origin) {\n  const headers = {\n    \'Content-Type\': \'text/csv; charset=utf-8\',\n    \'Cache-Control\': \'no-store\',\n    \'X-Robots-Tag\': \'noindex\',\n    \'X-Content-Type-Options\': \'nosniff\'\n  };\n  if (![\'GET\',\'HEAD\'].includes(request.method))\n    return new Response(null,{status:405,headers:{...headers,Allow:\'GET, HEAD\'}});\n  try {\n    const {products} = await readSharedCatalog(db);\n    if (!products.length) throw new Error(\'Empty feed\');\n    const lines = [\'id,title,description,availability,condition,price,link,image_link,brand\'];\n    for (const p of products) {\n      if (!/^[a-z0-9-]+$/.test(p.id) || !p.name || !p.image?.startsWith(\'/assets/\') || p.price <= 0)\n        throw new Error(\'Invalid product\');\n      lines.push(row([p.id,p.name,p.description || p.name,\n        p.stock === 0 ? \'out of stock\' : \'in stock\',\'new\',p.price+\'.00 EGP\',\n        origin+\'/products/\'+p.id+\'.html\',origin+p.image,\'WOODELA\']));\n    }\n    return new Response(request.method === \'HEAD\' ? null : lines.join(\'\\r\\n\')+\'\\r\\n\',{headers});\n  } catch {\n    return new Response(null,{status:503,headers});\n  }\n}\n\nreturn metaCatalog(request,env.PRODUCTION_ORDERS,\'https://woodela.com\');\n}\n'+src[i:]).encode()
+          def main():
+              global stage,NEW
+              stage='preflight / active deployment response'
+              original_deploy=live()
+              stage='preflight / active baseline at 100 percent'
+              vs=original_deploy['versions']
+              need(len(vs)==1 and vs[0]['version_id']==BASE and vs[0]['percentage']==100)
+              stage='preflight / script settings response'
+              original_settings=cf(S+'/settings')
+              stage='preflight / preview settings disabled'
+              previews_closed()
+              stage='preflight / baseline version and modules response'
+              old=version(BASE); baseline=modules(old,OLD)
+              stage='preflight / baseline source fingerprint'
+              need(sha(baseline[MAIN][1])==OLD)
+              stage='preflight / baseline asset configuration'
+              need(isinstance(old['assets']['config'],dict))
+              stage='preflight / baseline asset binding'
+              need(sum(b['type']=='assets' and b['name']=='ASSETS' for b in old['bindings'])==1)
+              stage='preflight / unique binding names'
+              need(len({b['name'] for b in old['bindings']})==len(old['bindings']))
+              stage='preflight / patch and expected output fingerprint'
+              mods=dict(baseline); mods[MAIN]=(baseline[MAIN][0],restore_code(baseline[MAIN][1]))
+              NEW=sha(mods[MAIN][1])
+              stage='preflight / candidate JavaScript syntax'
+              with tempfile.TemporaryDirectory() as d:
+                  f=pathlib.Path(d)/'candidate.mjs'; f.write_bytes(mods[MAIN][1])
+                  subprocess.run(['node','--check',str(f)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              candidate='d5f36228-6be0-49c7-acbc-bed19099a66d'
+              need(NEW=='313f419974796a7b149b59c49c6151173c8dc970c9152bb97ac9bb5f1e01e5d1')
+              need(cf(S+'/versions')['items'][0]['id']==candidate)
+              stage='readback / settings parity (leave unpromoted)'
+              returned=version(candidate)
+              downloaded=modules(returned,NEW)
+              need(downloaded==mods)
+              a,b=config(old),config(returned)
+              print('INFO config differences', [k for k in set(a)|set(b) if a.get(k)!=b.get(k)],flush=True)
+              need(a==b)
+              previews_closed()
+              need(live()==original_deploy and cf(S+'/settings')==original_settings)
+
+              stage='publish'
+              need(active(BASE))
+              print('INFO rollback',BASE,flush=True)
+              try:
+                  deploy(candidate)
+                  time.sleep(8)
+                  stage='verify live version'
+                  need(active(candidate))
+                  stage='public CSV'
+                  typ,data=public('/meta-catalog.csv')
+                  need(typ=='text/csv')
+                  rows=list(csv.reader(io.StringIO(data.decode())))
+                  need(rows.pop(0)=='id title description availability condition price link image_link brand'.split())
+                  need(len(rows)==11 and {r[0] for r in rows}==ids)
+                  print('INFO 11 IDs OK',flush=True)
+                  stage='storefront and tracking parity'
+                  after,products=home()
+                  need(before==after)
+                  stage='fields and images'
+                  for p in products:
+                      sku=p['id']
+                      need([sku,p['name'],p['description'] or p['name'],'out of stock' if p['stock']==0 else 'in stock','new',str(p['price'])+'.00 EGP',root+'/products/'+sku+'.html',root+p['image'],'WOODELA'] in rows)
+                      need(p['image'].startswith('/assets/'))
+                      mime,img=public(p['image'])
+                      need(mime.startswith('image/') and len(img)>100)
+                  print('INFO all live checks passed',candidate)
+              except Exception:
+                  print('INFO failure at',stage,flush=True)
+                  if active(candidate):
+                      deploy(BASE)
+                      time.sleep(6)
+                  need(active(BASE))
+                  print('INFO restored',BASE,flush=True)
+                  raise
+          try:
+              main()
+          except Exception:
+              print('INFO stopped',stage,flush=True)
+              raise
+          PYTHON
