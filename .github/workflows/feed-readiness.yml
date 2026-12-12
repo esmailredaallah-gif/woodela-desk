@@ -1,0 +1,47 @@
+name: WOODELA feed readiness
+on:
+  push:
+    branches: [audit/meta-feed-reference-1212]
+    paths: [.github/workflows/feed-readiness.yml]
+permissions: {}
+concurrency: woodela-production-publish
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read only version and D1 check
+        env:
+          CF_TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+        run: |
+          python3 - <<'PYTHON'
+          import json,os,urllib.request as u, urllib.error,hashlib,base64,re
+          root='https://api.cloudflare.com/client/v4/accounts/3933fe1ee8011f69a4c52e28d0398002'
+          def get(path):
+              try:
+                  with u.urlopen(u.Request(root+path,headers={'Authorization':'Bearer '+os.environ['CF_TOKEN']}),timeout=20) as r:return json.load(r)['result']
+              except urllib.error.HTTPError as e:
+                  print('INFO',path.split('?')[0],e.code)
+          workers=get('/workers/scripts') or []
+          bindings=set()
+          for w in workers:
+              name=w['id']
+              if not re.fullmatch('woodela-[a-z0-9-]+',name) or not any(t in name for t in ['production','control','owner-orders-reader','admin','-qa']):continue
+              a=get('/workers/scripts/'+name+'/deployments')
+              if not a or not a['deployments']:continue
+              d=a['deployments'][0]
+              for split in d['versions']:
+                  v=split['version_id']
+                  print('INFO',name,d['id'],v,split['percentage'])
+                  ver=get('/workers/workers/'+name+'/versions/'+v+'?include=modules')
+                  if not ver:continue
+                  for b in ver['bindings']:
+                      if b['type']=='d1' and b['name']=='PRODUCTION_ORDERS': bindings.add(b['id'])
+                  for m in ver['modules']:
+                      if m['name']==ver['main_module']:
+                          code=base64.b64decode(m['content_base64'])
+                          print('INFO',name,hashlib.sha256(code).hexdigest(),[s for s in ('store_design','storefront_catalog','qa_catalog_audit','store_design_history','production_order_admin','owner_push_devices') if s.encode() in code])
+          print('INFO production DB bindings',len(bindings))
+          db=get('/d1/database?name=woodela-orders-production')
+          print('INFO D1 identity',bool(db and len(bindings)==1 and db[0]['uuid'] in bindings))
+          if not db:raise SystemExit('D1 verification unavailable; deployment blocked')
