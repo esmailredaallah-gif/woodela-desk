@@ -1,7 +1,7 @@
 name: WOODELA price source read only
 on:
   push:
-    branches: [audit/price-source-1212]
+    branches: [audit/price-perf-1212]
     paths: [.github/workflows/cutover-check.yml]
 permissions: {}
 jobs:
@@ -42,9 +42,21 @@ jobs:
               print('AUDIT rollback reference confirmed',name,'assets',bool(current.get('assets')),'bindings',sorted(set(b['type'] for b in current['bindings'])))
               if name=='woodela-production':
                   src=mods[0].decode()
-                  for key in ['readSharedCatalog','renderCatalogDetail','wdOriginalDetail','renderSharedCatalog','renderCardPrices','related-card','featured-price','qaUnitPrice','studioPage','detail-purchase-price','applyStudio','unitPrice','renderStoreDesign']:
-                      print('AUDIT occurrences',key,src.count(key))
                   for line in src.splitlines():
-                      if len(line)<450 and re.search(r'\b(renderCatalogDetail|renderSharedCatalog|readSharedCatalog|studioPage|applyStudio|wdOriginalDetail|qaUnitPrice|renderStoreDesign)\(',line):
-                          print('AUDIT call',re.sub(r"""['"`][^'"`]*['"`]|[a-zA-Z0-9_-]{32,}""","...",line.strip())[:190])
+                      if len(line)<480 and re.search(r'pricedCatalogItem|wdOriginalCatalog|renderCards\(|renderCatalogDetail\(|renderSharedCatalog\(|^export |^import |^var .*default =|function studioDetail|function embeddedCatalog|\bconst page=',line):
+                          print('INFO',re.sub(r"""['"`][^'"`]*['"`]|[a-zA-Z0-9_-]{32,}""","...",line.strip())[:250])
+          PY
+      - name: Read QA plan
+        env:
+          QA: ${{ secrets.WOODELA_QA_CLOUDFLARE_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import urllib.request as u,urllib.error,os,json
+          for p in ['workers/subdomain','workers/account-settings','subscriptions','workers/scripts']:
+              try:
+                  d=json.load(u.urlopen(u.Request('https://api.cloudflare.com/client/v4/accounts/bf8c8e48549926bfe1c78eb58241574e/'+p,headers={'Authorization':'Bearer '+os.environ['QA'].strip()})))['result']
+                  if p=='subscriptions': print('INFO plans',[i['rate_plan']['id'] for i in d])
+                  elif p.endswith('scripts'):print('INFO models',set(i.get('usage_model') for i in d))
+                  else: print('INFO',p,d.get('default_usage_model'),d.get('subdomain'),list(d))
+              except urllib.error.HTTPError as e: print('INFO',p,e.code)
           PY
