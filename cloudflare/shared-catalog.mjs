@@ -99,15 +99,22 @@ export function renderCatalogDetail(html,product) {
   // A null stock value is continuous sale. Checkout only limits finite stock.
   const availability=product.stock===0?'https://schema.org/OutOfStock':'https://schema.org/InStock';
   const returnPolicy={'@type':'MerchantReturnPolicy',applicableCountry:'EG',
-    returnPolicyCategory:'https://schema.org/MerchantReturnFiniteReturnWindow',merchantReturnDays:14};
+    returnPolicyCategory:'https://schema.org/MerchantReturnFiniteReturnWindow',merchantReturnDays:14,
+    merchantReturnLink:'https://woodela.com/#policies'};
+  // Quote a single unit. The basket threshold applies to the entire order.
+  const shippingDetails={'@type':'OfferShippingDetails',
+    shippingDestination:{'@type':'DefinedRegion',addressCountry:'EG'},
+    shippingRate:{'@type':'MonetaryAmount',currency:'EGP',value:product.price>=1000?0:60},
+    shippingSettingsLink:'https://woodela.com/#policies',
+    description:'الشحن 60 جنيهًا للطلبات الأقل من 1000 جنيه، ومجاني من 1000 جنيه. التوصيل خلال 3 إلى 5 أيام.'};
   if(!html) {
-    const offer={'@type':'Offer',price:product.price,priceCurrency:'EGP',url:canonical,availability,hasMerchantReturnPolicy:returnPolicy};
+    const offer={'@type':'Offer',price:product.price,priceCurrency:'EGP',url:canonical,availability,shippingDetails,hasMerchantReturnPolicy:returnPolicy};
     const schema={'@context':'https://schema.org','@type':'Product',sku:product.id,name:product.name,
       description:product.description,image:[image],offers:offer};
     return `<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>${escape(product.name)} | WOODELA</title><meta name="description" content="${escape(product.description)}">
     <link rel="canonical" href="${canonical}"><meta property="og:image" content="${escape(image)}">
-    <script type="application/ld+json">${jsonScript(schema)}</script><link rel="stylesheet" href="/assets/product.css">
+    <script type="application/ld+json">${jsonScript(schema)}</script><link rel="preload" href="/assets/woodela-arabic.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="/assets/product.css">
     <body><header class="site-header"><a href="/">WOODELA</a></header><main><article class="product">
     <div class="product-photo"><img src="${escape(product.image)}" alt="${escape(product.name)}" fetchpriority="high"></div>
     <div class="product-info"><h1>${escape(product.name)}</h1><p>${escape(product.description)}</p>
@@ -129,6 +136,7 @@ export function renderCatalogDetail(html,product) {
       schema.image=[image,...originalImages.slice(1).filter(url=>url!==image)];
       schema.name=product.name;schema.description=product.description;schema.offers.price=product.price;
       schema.offers.availability=availability;
+      schema.offers.shippingDetails=shippingDetails;
       schema.offers.hasMerchantReturnPolicy=returnPolicy;
       return start+jsonScript(schema)+end;
     })
