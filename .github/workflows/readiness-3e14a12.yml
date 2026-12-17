@@ -1,0 +1,61 @@
+name: Read-only release verification
+on:
+  push:
+    branches: [audit/readiness-3e14a12]
+    paths: [.github/workflows/readiness-3e14a12.yml]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'esmailredaallah-gif/woodela-desk' && github.actor == github.repository_owner && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Inspect active modules in memory only
+        env:
+          TOKEN: ${{ secrets.WOODELA_PRODUCTION_CLOUDFLARE_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request as u,urllib.error as e,uuid,hashlib,base64
+          token=os.environ.pop('TOKEN').strip()
+          if not token:raise SystemExit('STOP unavailable')
+          class Block(u.HTTPRedirectHandler):
+            def redirect_request(self,*a):return None
+          def get(path):
+            url='https://api.cloudflare.com/client/v4/accounts/3933fe1ee8011f69a4c52e28d0398002/'+path
+            with u.build_opener(Block).open(u.Request(url,headers={'Authorization':'Bearer '+token}),timeout=15) as r:
+              data=json.load(r)
+              if data.get('success') is not True:raise ValueError()
+              return data['result']
+          def report(label,fn):
+            try:fn()
+            except e.HTTPError as err:print('STOP',label,err.code)
+            except Exception as err:print('STOP',label,type(err).__name__)
+          def credential():
+            with u.build_opener(Block).open(u.Request('https://api.cloudflare.com/client/v4/user/tokens/verify',headers={'Authorization':'Bearer '+token}),timeout=12) as r:
+              if json.load(r)['result']['status']!='active':raise SystemExit('STOP inactive')
+          report('credential',credential)
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          names=['woodela-production','woodela-control']
+          def inspect():
+            bindings=[]
+            for name in names:
+              live=get('workers/scripts/'+name+'/deployments')['deployments'][0]['versions']
+              if len(live)!=1 or live[0]['percentage']!=100:raise ValueError()
+              v=str(uuid.UUID(live[0]['version_id']))
+              print('CHECK active',name,v)
+              info=get('workers/workers/'+name+'/versions/'+v+'?include=modules')
+              mods={m['name']:base64.b64decode(m['content_base64'],validate=True) for m in info['modules']}
+              b={x['name']:x for x in info['bindings']}
+              bindings.append(b)
+              print('CHECK entry',name,sha(mods[info['main_module']]))
+              for k in ['woodela-control.mjs','design-bridge.mjs','shared-catalog.mjs','store-design.mjs','orders-production.js']:
+                if k in mods:print('CHECK fingerprint',k,sha(mods[k]))
+              print('CHECK manifest',name,len(mods),sha(json.dumps(sorted((k,sha(x)) for k,x in mods.items())).encode()))
+            s,c=bindings
+            print('CHECK binding pairs',all(s[x]['id']==c[y]['id'] for x,y in [('STORE_DESIGN_D1','CONTROL_DESIGN_DB'),('PRODUCTION_ORDERS','CONTROL_V20_CATALOG_DB')]),c['CONTROL_DESIGN_PREVIEW']['service']==names[0],c['OWNER_READER_SERVICE']['service']=='woodela-owner-orders-reader')
+          report('workers',inspect)
+          def plan():
+            data=get('subscriptions')
+            print('CHECK plan', [p for p in ['workers_paid','workers_free','workers_standard','workers_bundled'] if p in [x['rate_plan']['id'] for x in data]])
+          report('plan',plan)
+          PY
